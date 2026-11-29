@@ -214,16 +214,15 @@ void BmsBleClient::loop() {
         m_lastConnectAttempt = now;
 
         if (m_config.bms_mac.length() > 0) {
-            unsigned int firstByte = 0;
-            sscanf(m_config.bms_mac.c_str(), "%02x", &firstByte);
             static bool s_tryAlt = false;
-            uint8_t primaryType = ((firstByte & 0xC0) == 0xC0) ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
-            uint8_t secondaryType = (primaryType == BLE_ADDR_PUBLIC) ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
-            uint8_t useType = s_tryAlt ? secondaryType : primaryType;
+            // Most hardware BMS (JK, JBD, Daly, Ant, Redodo) use BLE_ADDR_PUBLIC (0) even when OUI starts with C0..FF
+            uint8_t useType = s_tryAlt ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
             s_tryAlt = !s_tryAlt;
 
             NimBLEAddress targetAddr(std::string(m_config.bms_mac.c_str()), useType);
-            connectToDevice(targetAddr, m_config.bms_name, m_config.bms_type);
+            if (connectToDevice(targetAddr, m_config.bms_name, m_config.bms_type)) {
+                s_tryAlt = false;
+            }
         } else {
             // Auto search for known devices
             for (const auto& dev : m_discoveredDevices) {
@@ -593,6 +592,10 @@ bool BmsBleClient::connectToDevice(const NimBLEAddress& address, const String& n
         Serial.println("[BLE] Found JK Service (0xFFE0)! Discovering characteristics...");
         m_pJkNotifyChar = nullptr;
         m_pJkWriteChar = nullptr;
+        NimBLERemoteCharacteristic* pJkFfe1 = nullptr;
+        NimBLERemoteCharacteristic* pJkFfe2 = nullptr;
+        NimBLERemoteCharacteristic* pJkAnyNotify = nullptr;
+        NimBLERemoteCharacteristic* pJkAnyWrite = nullptr;
 
         for (auto* c : pJkService->getCharacteristics(true)) {
             String uuid = c->getUUID().toString().c_str();
@@ -600,23 +603,37 @@ bool BmsBleClient::connectToDevice(const NimBLEAddress& address, const String& n
             Serial.printf("[BLE]   JK Char UUID: %s, handle: %d, canNotify: %d, canWrite: %d, canWriteNoResp: %d\n",
                           uuid.c_str(), c->getHandle(), c->canNotify(), c->canWrite(), c->canWriteNoResponse());
 
-            if (uuid.indexOf("ffe2") >= 0 || (c->canWriteNoResponse() && !c->canNotify())) {
-                m_pJkWriteChar = c;
+            if (uuid.indexOf("ffe1") >= 0) {
+                pJkFfe1 = c;
+            } else if (uuid.indexOf("ffe2") >= 0) {
+                pJkFfe2 = c;
             }
-            if (uuid.indexOf("ffe1") >= 0 || c->canNotify()) {
-                m_pJkNotifyChar = c;
-                c->subscribe(true, [this](NimBLERemoteCharacteristic* pChar, uint8_t* pData, size_t length, bool isNotify) {
-                    this->handleJkPacket(pData, length);
-                });
-                Serial.printf("[BLE]   Subscribed to JK notifications on handle %d\n", c->getHandle());
+            if (!pJkAnyNotify && c->canNotify()) {
+                pJkAnyNotify = c;
+            }
+            if (!pJkAnyWrite && (c->canWriteNoResponse() || c->canWrite())) {
+                pJkAnyWrite = c;
             }
         }
 
-        if (!m_pJkWriteChar && m_pJkNotifyChar) {
-            m_pJkWriteChar = m_pJkNotifyChar;
+        // Standard JK-BMS (incl. JK-BD6A24S6PD, v11-v19): 0xFFE1 is primary Notify+Write.
+        // Do NOT let 0xFFE2 (which on JK-BD6A24S6PD also advertises Notify:1, Wr:1) overwrite 0xFFE1!
+        m_pJkNotifyChar = (pJkFfe1 && pJkFfe1->canNotify()) ? pJkFfe1 : pJkAnyNotify;
+        if (pJkFfe1 && (pJkFfe1->canWriteNoResponse() || pJkFfe1->canWrite())) {
+            m_pJkWriteChar = pJkFfe1;
+        } else if (pJkFfe2 && (pJkFfe2->canWriteNoResponse() || pJkFfe2->canWrite())) {
+            m_pJkWriteChar = pJkFfe2;
+        } else {
+            m_pJkWriteChar = pJkAnyWrite ? pJkAnyWrite : m_pJkNotifyChar;
         }
 
         if (m_pJkNotifyChar) {
+            m_pJkNotifyChar->subscribe(true, [this](NimBLERemoteCharacteristic* pChar, uint8_t* pData, size_t length, bool isNotify) {
+                this->handleJkPacket(pData, length);
+            });
+            Serial.printf("[BLE]   Subscribed to JK notifications on handle %d (%s)\n",
+                          m_pJkNotifyChar->getHandle(), m_pJkNotifyChar->getUUID().toString().c_str());
+
             m_isConnected = true;
             m_telemetry.connected = true;
             m_telemetry.bms_type = "JK-BMS";
@@ -629,7 +646,8 @@ bool BmsBleClient::connectToDevice(const NimBLEAddress& address, const String& n
             auto frameDev = buildJkFrame(0x97, 0, 0);
             NimBLERemoteCharacteristic* writeChar = m_pJkWriteChar ? m_pJkWriteChar : m_pJkNotifyChar;
             if (writeChar) {
-                writeChar->writeValue(frameDev.data(), frameDev.size(), false);
+                bool useResp = !writeChar->canWriteNoResponse() && writeChar->canWrite();
+                writeChar->writeValue(frameDev.data(), frameDev.size(), useResp);
             }
 
             delay(250);
@@ -942,30 +960,49 @@ void BmsBleClient::sendJkPollRequest() {
     NimBLERemoteCharacteristic* target = m_pJkWriteChar ? m_pJkWriteChar : m_pJkNotifyChar;
     if (!target) return;
     auto frame = buildJkFrame(0x96, 0, 0);
-    target->writeValue(frame.data(), frame.size(), false);
+    bool useResp = !target->canWriteNoResponse() && target->canWrite();
+    target->writeValue(frame.data(), frame.size(), useResp);
 }
 
 void BmsBleClient::handleJkPacket(const uint8_t* data, size_t len) {
     if (len == 0) return;
 
-    if (m_rxBuffer.size() > 500) {
-        m_rxBuffer.clear();
-    }
-    // If packet starts with JK response header 0x55 0xAA 0xEB 0x90, reset buffer
-    if (len >= 4 && data[0] == 0x55 && data[1] == 0xAA && data[2] == 0xEB && data[3] == 0x90) {
+    if (m_rxBuffer.size() > 600) {
         m_rxBuffer.clear();
     }
 
     m_rxBuffer.insert(m_rxBuffer.end(), data, data + len);
 
-    if (m_rxBuffer.size() >= 5 && m_rxBuffer[0] == 0x55 && m_rxBuffer[1] == 0xAA && m_rxBuffer[2] == 0xEB && m_rxBuffer[3] == 0x90) {
+    // Sliding-window header resync: strip any leading junk (e.g. "AT\r\n" / 41 54 0D 0A)
+    // before the 0x55 0xAA 0xEB 0x90 frame start signature.
+    size_t hdrPos = std::string::npos;
+    for (size_t i = 0; i + 3 < m_rxBuffer.size(); ++i) {
+        if (m_rxBuffer[i] == 0x55 && m_rxBuffer[i + 1] == 0xAA &&
+            m_rxBuffer[i + 2] == 0xEB && m_rxBuffer[i + 3] == 0x90) {
+            hdrPos = i;
+            break;
+        }
+    }
+    if (hdrPos == std::string::npos) {
+        if (m_rxBuffer.size() > 3) {
+            m_rxBuffer.erase(m_rxBuffer.begin(), m_rxBuffer.end() - 3);
+        }
+        return;
+    }
+    if (hdrPos > 0) {
+        m_rxBuffer.erase(m_rxBuffer.begin(), m_rxBuffer.begin() + hdrPos);
+    }
+
+    if (m_rxBuffer.size() >= 5) {
         uint8_t frameType = m_rxBuffer[4];
-        if (frameType == 0x01 && m_rxBuffer.size() >= 130) {
+        if (frameType == 0x01 && m_rxBuffer.size() >= 300) {
             decodeJkSettings(m_rxBuffer);
-            m_rxBuffer.clear();
+            m_rxBuffer.erase(m_rxBuffer.begin(), m_rxBuffer.begin() + 300);
         } else if (frameType == 0x02 && m_rxBuffer.size() >= 300) {
             decodeJkCellInfo(m_rxBuffer);
-            m_rxBuffer.clear();
+            m_rxBuffer.erase(m_rxBuffer.begin(), m_rxBuffer.begin() + 300);
+        } else if (frameType == 0x03 && m_rxBuffer.size() >= 300) {
+            m_rxBuffer.erase(m_rxBuffer.begin(), m_rxBuffer.begin() + 300);
         }
     }
 }
