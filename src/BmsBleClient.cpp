@@ -152,6 +152,11 @@ bool BmsBleClient::init() {
 }
 
 void BmsBleClient::setTargetConfig(const AppConfig& cfg) {
+    if (!m_config.bms_mac.equalsIgnoreCase(cfg.bms_mac)) {
+        m_preferredAddrType = BLE_ADDR_PUBLIC;
+        m_connectFailStreak = 0;
+        m_hasConnectedOnce = false;
+    }
     m_config = cfg;
 }
 
@@ -202,6 +207,7 @@ String BmsBleClient::getDiscoveredDevicesJson() {
 }
 
 void BmsBleClient::loop() {
+    if (m_otaPaused) return;
     uint32_t now = millis();
 
     // Check scan timeout
@@ -214,14 +220,20 @@ void BmsBleClient::loop() {
         m_lastConnectAttempt = now;
 
         if (m_config.bms_mac.length() > 0) {
-            static bool s_tryAlt = false;
-            // Most hardware BMS (JK, JBD, Daly, Ant, Redodo) use BLE_ADDR_PUBLIC (0) even when OUI starts with C0..FF
-            uint8_t useType = s_tryAlt ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
-            s_tryAlt = !s_tryAlt;
+            // Most hardware BMS (JK, JBD, Daly, Ant, Redodo) use BLE_ADDR_PUBLIC (0).
+            // Avoid wasting 50% of reconnect attempts on BLE_ADDR_RANDOM once a working addr type is known:
+            // probe the alternate type only every 4th failure after a prior successful connection (or every 2nd before first connect).
+            uint8_t altType = (m_preferredAddrType == BLE_ADDR_PUBLIC) ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
+            bool probeAlt = m_hasConnectedOnce ? (m_connectFailStreak >= 3) : ((m_connectFailStreak % 2) == 1);
+            uint8_t useType = probeAlt ? altType : m_preferredAddrType;
 
             NimBLEAddress targetAddr(std::string(m_config.bms_mac.c_str()), useType);
             if (connectToDevice(targetAddr, m_config.bms_name, m_config.bms_type)) {
-                s_tryAlt = false;
+                m_preferredAddrType = useType;
+                m_hasConnectedOnce = true;
+                m_connectFailStreak = 0;
+            } else {
+                m_connectFailStreak = probeAlt ? 0 : (m_connectFailStreak + 1);
             }
         } else {
             // Auto search for known devices
@@ -250,10 +262,11 @@ void BmsBleClient::loop() {
                 sendDalyCommand(cmd);
                 m_pollStep++;
             }
-        } else if (now - m_lastPollTime >= 1000) {
-            m_lastPollTime = now;
-
-            if (m_telemetry.bms_type == "JBD-BMS") {
+        } else if (m_telemetry.bms_type == "JBD-BMS") {
+            // 2s poll interval for JBD (especially onboard UP-series BLE modules like UP16S031)
+            // reduces UART-BLE bridge load and improves Wi-Fi/BLE coexistence stability
+            if (now - m_lastPollTime >= 2000) {
+                m_lastPollTime = now;
                 // Alternate between Basic Info (0x03) and Cell Voltages (0x04)
                 // Periodically request Device Name (0x05) if not yet fetched
                 if (m_pollStep % 10 == 9 && (m_telemetry.device_name.length() == 0 || m_telemetry.device_name == "JBD-BMS")) {
@@ -264,7 +277,11 @@ void BmsBleClient::loop() {
                     sendJbdCommand(0xA5, 0x04); // Request Cell Voltages
                 }
                 m_pollStep++;
-            } else if (m_telemetry.bms_type == "JK-BMS") {
+            }
+        } else if (now - m_lastPollTime >= 1000) {
+            m_lastPollTime = now;
+
+            if (m_telemetry.bms_type == "JK-BMS") {
                 // If connected to JK-BMS, only poll if silent for > 4s
                 if (m_telemetry.last_update == 0 || (now - m_telemetry.last_update > 4000)) {
                     sendJkPollRequest();
@@ -285,8 +302,8 @@ bool BmsBleClient::connectToDevice(const NimBLEAddress& address, const String& n
     if (m_pClient == nullptr) {
         m_pClient = NimBLEDevice::createClient();
         m_pClient->setClientCallbacks(new BmsClientCallbacks(), false);
-        m_pClient->setConnectionParams(24, 48, 0, 400); // 30ms - 60ms interval, 4s timeout (Optimal for Wi-Fi coexistence)
-        m_pClient->setConnectTimeout(1500);
+        m_pClient->setConnectionParams(32, 64, 0, 800); // 40ms - 80ms interval, 8s supervision timeout (robust Wi-Fi/BLE coexistence)
+        m_pClient->setConnectTimeout(4000);             // 4s connect timeout for slower-advertising / weak-RSSI BMS modules
     }
 
     bool ok = m_pClient->connect(address, false);
@@ -686,6 +703,22 @@ void BmsBleClient::reconnect() {
     Serial.println("[BLE] Manual reconnection triggered.");
     disconnect();
     m_lastConnectAttempt = 0;
+}
+
+void BmsBleClient::setOtaPaused(bool paused) {
+    m_otaPaused = paused;
+    if (paused) {
+        Serial.println("[BLE] Pausing BLE for OTA update...");
+        if (m_isScanning) {
+            NimBLEScan* pScan = NimBLEDevice::getScan();
+            if (pScan) pScan->stop();
+            m_isScanning = false;
+        }
+        disconnect();
+    } else {
+        Serial.println("[BLE] Resuming BLE after OTA...");
+        m_lastConnectAttempt = 0;
+    }
 }
 
 // ======================== JBD Implementation ========================

@@ -31,7 +31,8 @@ static uint32_t g_wifiConnectStartTime = 0;
 void setupWifi() {
     WiFi.persistent(false);
     WiFi.disconnect(true);
-    WiFi.setSleep(false);
+    // WIFI_PS_MIN_MODEM is required on single-radio ESP32-C6/S3 for stable Wi-Fi + BLE coexistence
+    WiFi.setSleep(WIFI_PS_MIN_MODEM);
     delay(100);
 
     if (g_config.wifi_ssid.length() > 0) {
@@ -440,7 +441,7 @@ void setup() {
     Serial.println("\n==========================================");
     Serial.println("  Universal BMS Smart Monitor (ESP32-C6)  ");
     Serial.println("   Protocols: JK | JBD | Daly | Ant | Redodo   ");
-    Serial.println("             Version: v1.3.0              ");
+    Serial.println("             Version: v1.4.0              ");
     Serial.println("==========================================");
 
     pinMode(BUTTON_PIN, INPUT_PULLUP);

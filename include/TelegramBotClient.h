@@ -5,6 +5,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <Update.h>
 
 #include "Config.h"
 #include "BmsBleClient.h"
@@ -25,12 +26,12 @@ public:
                 self->workerLoop();
             },
             "tg_worker",
-            8192,
+            10240,
             this,
             1,
             &m_taskHandle
         );
-        Serial.println("[Telegram] Background worker task initialized (Priority 1, 8KB stack)");
+        Serial.println("[Telegram] Background worker task initialized (Priority 1, 10KB stack)");
     }
 
     void reloadConfig() {
@@ -127,6 +128,40 @@ private:
     // Cooldown interval for recurring critical alerts (15 minutes)
     static const uint32_t ALERT_COOLDOWN_MS = 15 * 60 * 1000;
 
+    // Chip-specific OTA constants
+#if defined(CONFIG_IDF_TARGET_ESP32C6)
+    static constexpr uint16_t EXPECTED_CHIP_ID = 0x000D;
+    static constexpr const char* CHIP_NAME = "ESP32-C6";
+    static constexpr const char* GITHUB_OTA_URL = "https://raw.githubusercontent.com/tigersumy/JK-JBD-BMS-Smart-Monitor-ESP32-C6/main/bin/esp32c6_universal_bms_monitor_app.bin";
+#elif defined(CONFIG_IDF_TARGET_ESP32S3)
+    static constexpr uint16_t EXPECTED_CHIP_ID = 0x0009;
+    static constexpr const char* CHIP_NAME = "ESP32-S3";
+    static constexpr const char* GITHUB_OTA_URL = "https://raw.githubusercontent.com/tigersumy/JK-JBD-BMS-Smart-Monitor-ESP32-C6/main/bin/esp32s3_universal_bms_monitor_app.bin";
+#else
+    static constexpr uint16_t EXPECTED_CHIP_ID = 0x0000;
+    static constexpr const char* CHIP_NAME = "ESP32";
+    static constexpr const char* GITHUB_OTA_URL = "";
+#endif
+
+    // Pending Telegram OTA state
+    enum PendingOtaType : uint8_t { OTA_NONE = 0, OTA_TG_FILE = 1, OTA_URL = 2 };
+    PendingOtaType m_pendingOtaType = OTA_NONE;
+    String   m_pendingOtaRef = "";     // Telegram file_id or HTTPS URL
+    String   m_pendingOtaName = "";    // Filename for display
+    size_t   m_pendingOtaSize = 0;     // Expected size (0 if URL)
+    int64_t  m_pendingOtaChatId = 0;
+    uint32_t m_pendingOtaTime = 0;
+    static const uint32_t OTA_CONFIRM_TIMEOUT_MS = 5 * 60 * 1000;
+
+    void clearPendingOta() {
+        m_pendingOtaType = OTA_NONE;
+        m_pendingOtaRef = "";
+        m_pendingOtaName = "";
+        m_pendingOtaSize = 0;
+        m_pendingOtaChatId = 0;
+        m_pendingOtaTime = 0;
+    }
+
     void workerLoop() {
         while (true) {
             if (!isEnabled() || WiFi.status() != WL_CONNECTED) {
@@ -142,8 +177,8 @@ private:
                 checkAlerts();
             }
 
-            // Smooth pause between polls: preserves Wi-Fi/BLE RF coexistence
-            vTaskDelay(pdMS_TO_TICKS(1800));
+            // Smooth pause between polls: preserves Wi-Fi/BLE RF coexistence on single-radio ESP32-C6
+            vTaskDelay(pdMS_TO_TICKS(4000));
         }
     }
 
@@ -339,8 +374,8 @@ private:
         float deltaMv = telem.delta_cell_v * 1000.0f;
         String deltaIcon = (deltaMv >= 100.0f) ? "🚨 " : (deltaMv >= 50.0f ? "⚠️ " : "✅ ");
         msg += "📐 <b>Дисбаланс ΔV:</b> " + deltaIcon + "<code>" + String(deltaMv, 0) + " mV</code>\n";
-        msg += "• Min: C" + String(telem.min_cell_idx + 1) + " (<code>" + String(telem.min_cell_v, 3) + " V</code>) 🔻\n";
-        msg += "• Max: C" + String(telem.max_cell_idx + 1) + " (<code>" + String(telem.max_cell_v, 3) + " V</code>) 🔺\n\n";
+        msg += "• Min: C" + String(telem.min_cell_idx) + " (<code>" + String(telem.min_cell_v, 3) + " V</code>) 🔻\n";
+        msg += "• Max: C" + String(telem.max_cell_idx) + " (<code>" + String(telem.max_cell_v, 3) + " V</code>) 🔺\n\n";
 
         // Temperatures
         msg += "🌡️ <b>Температури:</b>\n";
@@ -383,8 +418,8 @@ private:
             char buf[32];
             snprintf(buf, sizeof(buf), "C%02u: %.3f V", i + 1, v);
             msg += buf;
-            if (i == telem.min_cell_idx) msg += " 🔻";
-            else if (i == telem.max_cell_idx) msg += " 🔺";
+            if (telem.min_cell_idx > 0 && (i + 1) == telem.min_cell_idx) msg += " 🔻";
+            else if (telem.max_cell_idx > 0 && (i + 1) == telem.max_cell_idx) msg += " 🔺";
             else if (telem.balancing_active && (telem.balancing_mask & (1UL << i))) msg += " ⚡";
             msg += "\n";
         }
@@ -392,8 +427,8 @@ private:
 
         float deltaMv = telem.delta_cell_v * 1000.0f;
         String deltaIcon = (deltaMv >= 100.0f) ? "🚨 " : (deltaMv >= 50.0f ? "⚠️ " : "✅ ");
-        msg += "🔻 <b>Мінімум:</b> C" + String(telem.min_cell_idx + 1) + " (<code>" + String(telem.min_cell_v, 3) + " V</code>)\n";
-        msg += "🔺 <b>Максимум:</b> C" + String(telem.max_cell_idx + 1) + " (<code>" + String(telem.max_cell_v, 3) + " V</code>)\n";
+        msg += "🔻 <b>Мінімум:</b> C" + String(telem.min_cell_idx) + " (<code>" + String(telem.min_cell_v, 3) + " V</code>)\n";
+        msg += "🔺 <b>Максимум:</b> C" + String(telem.max_cell_idx) + " (<code>" + String(telem.max_cell_v, 3) + " V</code>)\n";
         msg += "⚡ <b>Дисбаланс ΔV:</b> " + deltaIcon + "<code>" + String(deltaMv, 0) + " mV</code>\n";
         return msg;
     }
@@ -451,9 +486,10 @@ private:
     }
 
     String buildInfoMessage() {
-        String msg = "ℹ️ <b>Системна інформація ESP32-C6:</b>\n\n";
-        msg += "• Прошивка: <b>Universal BMS Monitor v1.3.0 (Telegram)</b>\n";
+        String msg = "ℹ️ <b>Системна інформація " + String(CHIP_NAME) + ":</b>\n\n";
+        msg += "• Прошивка: <b>Universal BMS Monitor v1.4.0 (Telegram OTA)</b>\n";
         msg += "• Вільний RAM (Heap): <code>" + String(ESP.getFreeHeap() / 1024) + " KB</code>\n";
+        msg += "• Вільний OTA-розділ: <code>" + String(ESP.getFreeSketchSpace() / 1024) + " KB</code>\n";
         msg += "• Wi-Fi RSSI: <code>" + String(WiFi.RSSI()) + " dBm</code>\n";
         msg += "• IP адреса: <code>" + WiFi.localIP().toString() + "</code>\n";
         msg += "• Час роботи (Uptime): <code>" + String(millis() / 60000) + " хв</code>\n";
@@ -462,6 +498,316 @@ private:
             msg += "• BLE статус: " + String(telem.connected ? "🟢 З'єднано з BMS" : "🔴 Пошук BMS...") + "\n";
         }
         return msg;
+    }
+
+    String buildOtaMenuMessage() {
+        String msg = "🔄 <b>OTA оновлення прошивки через Telegram</b>\n\n";
+        msg += "• Платформа: <code>" + String(CHIP_NAME) + "</code>\n";
+        msg += "• Поточна версія: <b>v1.4.0</b>\n";
+        msg += "• Доступно для OTA: <code>" + String(ESP.getFreeSketchSpace() / 1024) + " KB</code>\n\n";
+        msg += "<b>Способи оновлення:</b>\n";
+        msg += "1️⃣ Надішліть файл <code>*_app.bin</code> документом прямо в цей чат.\n";
+        msg += "2️⃣ Натисніть кнопку нижче для оновлення з GitHub (<code>main</code>).\n";
+        msg += "3️⃣ Або надішліть <code>/ota https://.../_app.bin</code>.\n\n";
+        msg += "🛡️ <i>Автоперевірка заголовка ESP, чіпа (" + String(CHIP_NAME) + ") та захист від випадкового _factory.bin.</i>";
+        return msg;
+    }
+
+    String buildOtaMenuKeyboard() {
+        if (strlen(GITHUB_OTA_URL) > 0) {
+            return "{\"inline_keyboard\":["
+                   "[{\"text\":\"☁️ Оновити з GitHub (main)\",\"callback_data\":\"req_ota_github\"}],"
+                   "[{\"text\":\"📊 Статус АКБ\",\"callback_data\":\"status_refresh\"}]"
+                   "]}";
+        }
+        return "{\"inline_keyboard\":[[{\"text\":\"📊 Статус АКБ\",\"callback_data\":\"status_refresh\"}]]}";
+    }
+
+    String buildOtaConfirmKeyboard() {
+        return "{\"inline_keyboard\":["
+               "[{\"text\":\"✅ ТАК, ОНОВИТИ ПРОШИВКУ\",\"callback_data\":\"cf_ota_start\"}],"
+               "[{\"text\":\"❌ СКАСУВАТИ\",\"callback_data\":\"cf_ota_cancel\"}]"
+               "]}";
+    }
+
+    // Acknowledge processed updates before rebooting so Telegram won't replay the OTA trigger
+    void ackLatestUpdate() {
+        if (m_lastUpdateId <= 0) return;
+        String urlParams = "getUpdates?offset=" + String(m_lastUpdateId + 1) + "&limit=1&timeout=0";
+        sendApiRequest(urlParams, "{}");
+    }
+
+    bool resolveTelegramFileUrl(const String& fileId, String& outUrl, String& outErr) {
+        JsonDocument reqDoc;
+        reqDoc["file_id"] = fileId;
+        String payload;
+        serializeJson(reqDoc, payload);
+
+        String resp = sendApiRequest("getFile", payload);
+        if (resp.length() == 0) {
+            outErr = "Порожня відповідь від Telegram getFile API.";
+            return false;
+        }
+        JsonDocument resDoc;
+        DeserializationError err = deserializeJson(resDoc, resp);
+        if (err || !resDoc["ok"].as<bool>()) {
+            String desc = resDoc["description"].as<String>();
+            outErr = desc.length() > 0 ? ("Telegram getFile: " + desc) : "Не вдалося отримати шлях до файлу в Telegram.";
+            return false;
+        }
+        String filePath = resDoc["result"]["file_path"].as<String>();
+        if (filePath.length() == 0) {
+            outErr = "Telegram не повернув file_path.";
+            return false;
+        }
+        outUrl = "https://api.telegram.org/file/bot" + m_config.bot_token + "/" + filePath;
+        return true;
+    }
+
+    void handleIncomingDocument(int64_t chatId, JsonObject docObj) {
+        if (!isAuthorized(chatId)) {
+            sendMessage(chatId, "⛔ <b>Доступ заборонено!</b> OTA доступне лише авторизованим адміністраторам.");
+            return;
+        }
+
+        String fileName = docObj["file_name"].as<String>();
+        String fileId = docObj["file_id"].as<String>();
+        size_t fileSize = docObj["file_size"].as<size_t>();
+        String lowerName = fileName;
+        lowerName.toLowerCase();
+
+        if (!lowerName.endsWith(".bin")) {
+            sendMessage(chatId, "ℹ️ Для OTA оновлення надішліть бінарний файл прошивки з розширенням <code>.bin</code> (наприклад, <code>esp32c6_universal_bms_monitor_app.bin</code>).");
+            return;
+        }
+
+        if (lowerName.indexOf("factory") >= 0) {
+            sendMessage(chatId, "❌ <b>Відхилено:</b> файл <code>" + fileName + "</code> схожий на <code>factory.bin</code> (для USB-прошивки з адреси 0x0000).\n\nДля OTA надішліть <code>*_app.bin</code>!");
+            return;
+        }
+
+        size_t maxSpace = ESP.getFreeSketchSpace();
+        if (fileSize < 100000) {
+            sendMessage(chatId, "❌ Файл занадто малий (" + String(fileSize) + " байт) — не схожий на прошивку ESP32.");
+            return;
+        }
+        if (maxSpace > 0 && fileSize > maxSpace) {
+            sendMessage(chatId, "❌ Файл (" + String(fileSize / 1024) + " KB) не поміститься в OTA-розділ (" + String(maxSpace / 1024) + " KB).");
+            return;
+        }
+
+        m_pendingOtaType = OTA_TG_FILE;
+        m_pendingOtaRef = fileId;
+        m_pendingOtaName = fileName;
+        m_pendingOtaSize = fileSize;
+        m_pendingOtaChatId = chatId;
+        m_pendingOtaTime = millis();
+
+        String prompt = "📦 <b>Підтвердження OTA оновлення</b>\n\n";
+        prompt += "• Файл: <code>" + fileName + "</code>\n";
+        prompt += "• Розмір: <code>" + String(fileSize / 1024.0f, 1) + " KB</code>\n";
+        prompt += "• Платформа: <code>" + String(CHIP_NAME) + "</code>\n\n";
+        prompt += "⚠️ <i>Під час оновлення BLE буде тимчасово призупинено, а після запису плата перезавантажиться.</i>";
+        sendMessage(chatId, prompt, buildOtaConfirmKeyboard());
+    }
+
+    void performTelegramOta(int64_t chatId, int32_t msgId) {
+        PendingOtaType otaType = m_pendingOtaType;
+        String otaRef = m_pendingOtaRef;
+        String otaName = m_pendingOtaName;
+        clearPendingOta();
+
+        // Acknowledge update offset immediately so reboot will never re-trigger OTA
+        ackLatestUpdate();
+
+        String downloadUrl = "";
+        if (otaType == OTA_TG_FILE) {
+            String resolveErr;
+            if (!resolveTelegramFileUrl(otaRef, downloadUrl, resolveErr)) {
+                editMessageText(chatId, msgId, "❌ <b>Помилка OTA:</b> " + resolveErr);
+                return;
+            }
+        } else if (otaType == OTA_URL) {
+            downloadUrl = otaRef;
+        } else {
+            editMessageText(chatId, msgId, "❌ Немає активного запиту OTA.");
+            return;
+        }
+
+        editMessageText(chatId, msgId,
+                        "⏳ <b>OTA оновлення розпочато...</b>\n\n"
+                        "• Файл: <code>" + otaName + "</code>\n"
+                        "• Крок 1/2: Пауза BLE та завантаження прошивки...\n"
+                        "<i>Не вимикайте живлення " + String(CHIP_NAME) + "!</i>");
+
+        if (m_bleClient) {
+            m_bleClient->setOtaPaused(true);
+            vTaskDelay(pdMS_TO_TICKS(350));
+        }
+
+        String errMsg = "";
+        bool success = false;
+        size_t totalWritten = 0;
+
+        WiFiClientSecure client;
+        client.setInsecure();
+        client.setTimeout(20000);
+
+        HTTPClient http;
+        http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+        http.setTimeout(20000);
+
+        if (!http.begin(client, downloadUrl)) {
+            errMsg = "Не вдалося ініціалізувати HTTPS-з'єднання.";
+        } else {
+            int httpCode = http.GET();
+            if (httpCode != HTTP_CODE_OK) {
+                errMsg = "HTTP помилка завантаження: " + String(httpCode) + " (" + http.errorToString(httpCode) + ")";
+            } else {
+                int contentLen = http.getSize();
+                size_t maxSpace = ESP.getFreeSketchSpace();
+
+                if (contentLen > 0 && contentLen < 100000) {
+                    errMsg = "Файл занадто малий (" + String(contentLen) + " байт).";
+                } else if (contentLen > 0 && maxSpace > 0 && (size_t)contentLen > maxSpace) {
+                    errMsg = "Прошивка (" + String(contentLen / 1024) + " KB) більша за OTA-розділ (" + String(maxSpace / 1024) + " KB).";
+                } else {
+                    WiFiClient* stream = http.getStreamPtr();
+                    uint8_t* buf = new (std::nothrow) uint8_t[2048];
+                    if (!buf) {
+                        errMsg = "Недостатньо вільної пам'яті RAM для буфера OTA.";
+                    } else {
+                        uint8_t headerBuf[64];
+                        size_t headerGot = 0;
+                        bool updateStarted = false;
+                        uint32_t lastDataMs = millis();
+
+                        while (http.connected() && (contentLen <= 0 || totalWritten < (size_t)contentLen)) {
+                            size_t avail = stream->available();
+                            if (avail == 0) {
+                                if (millis() - lastDataMs > 15000) {
+                                    errMsg = "Таймаут очікування даних під час завантаження.";
+                                    break;
+                                }
+                                vTaskDelay(pdMS_TO_TICKS(5));
+                                continue;
+                            }
+
+                            size_t toRead = avail > 2048 ? 2048 : avail;
+                            int bytesRead = stream->readBytes(buf, toRead);
+                            if (bytesRead <= 0) {
+                                vTaskDelay(pdMS_TO_TICKS(5));
+                                continue;
+                            }
+                            lastDataMs = millis();
+
+                            const uint8_t* writePtr = buf;
+                            size_t writeLen = (size_t)bytesRead;
+
+                            // Buffer first 36 bytes to verify ESP32 app image header before erasing flash
+                            if (!updateStarted) {
+                                size_t need = 36 - headerGot;
+                                size_t copyLen = writeLen < need ? writeLen : need;
+                                memcpy(headerBuf + headerGot, writePtr, copyLen);
+                                headerGot += copyLen;
+                                writePtr += copyLen;
+                                writeLen -= copyLen;
+
+                                if (headerGot < 36) {
+                                    continue;
+                                }
+
+                                // 1. ESP image magic byte (0xE9)
+                                if (headerBuf[0] != 0xE9) {
+                                    errMsg = "Невалідний заголовок файлу (очікується ESP image 0xE9, отримано 0x" + String(headerBuf[0], HEX) + ").";
+                                    break;
+                                }
+
+                                // 2. esp_app_desc_t magic word at offset 32 (0xABCD5432) -> rejects factory.bin!
+                                uint32_t appDescMagic = ((uint32_t)headerBuf[32]) |
+                                                        ((uint32_t)headerBuf[33] << 8) |
+                                                        ((uint32_t)headerBuf[34] << 16) |
+                                                        ((uint32_t)headerBuf[35] << 24);
+                                if (appDescMagic != 0xABCD5432UL) {
+                                    errMsg = "Файл не є OTA app-образом (можливо це factory.bin). Використовуйте *_app.bin!";
+                                    break;
+                                }
+
+                                // 3. Chip ID at offset 12 (0x000D = ESP32-C6, 0x0009 = ESP32-S3)
+                                uint16_t fileChipId = ((uint16_t)headerBuf[12]) | ((uint16_t)headerBuf[13] << 8);
+                                if (EXPECTED_CHIP_ID != 0 && fileChipId != EXPECTED_CHIP_ID) {
+                                    String gotChip = (fileChipId == 0x000D) ? "ESP32-C6" : ((fileChipId == 0x0009) ? "ESP32-S3" : ("0x" + String(fileChipId, HEX)));
+                                    errMsg = "Невідповідна платформа прошивки! Файл зібрано для " + gotChip + ", а цей пристрій — " + String(CHIP_NAME) + ".";
+                                    break;
+                                }
+
+                                if (!Update.begin(contentLen > 0 ? (size_t)contentLen : UPDATE_SIZE_UNKNOWN, U_FLASH)) {
+                                    errMsg = "Update.begin() помилка: " + String(Update.errorString());
+                                    break;
+                                }
+                                updateStarted = true;
+
+                                if (Update.write(headerBuf, headerGot) != headerGot) {
+                                    errMsg = "Помилка запису заголовка у flash: " + String(Update.errorString());
+                                    break;
+                                }
+                                totalWritten += headerGot;
+                            }
+
+                            if (writeLen > 0) {
+                                size_t written = Update.write(const_cast<uint8_t*>(writePtr), writeLen);
+                                if (written != writeLen) {
+                                    errMsg = "Помилка запису у flash: " + String(Update.errorString());
+                                    break;
+                                }
+                                totalWritten += written;
+                            }
+                            vTaskDelay(1);
+                        }
+
+                        delete[] buf;
+
+                        if (errMsg.length() == 0) {
+                            if (!updateStarted) {
+                                errMsg = "Завантажено замало даних (" + String(headerGot) + " байт).";
+                            } else if (contentLen > 0 && totalWritten != (size_t)contentLen) {
+                                errMsg = "Завантаження перервано: отримано " + String(totalWritten) + " з " + String(contentLen) + " байт.";
+                            } else if (!Update.end(true)) {
+                                errMsg = "Update.end() помилка: " + String(Update.errorString());
+                            } else {
+                                success = true;
+                            }
+                        }
+
+                        if (!success && updateStarted) {
+                            Update.abort();
+                        }
+                    }
+                }
+            }
+            http.end();
+        }
+
+        if (success) {
+            Serial.printf("[OTA] Telegram OTA SUCCESS (%u bytes). Rebooting...\n", (unsigned int)totalWritten);
+            editMessageText(chatId, msgId,
+                            "✅ <b>OTA оновлення успішно завершено!</b>\n\n"
+                            "• Файл: <code>" + otaName + "</code>\n"
+                            "• Записано: <code>" + String(totalWritten / 1024.0f, 1) + " KB</code>\n"
+                            "🔄 <i>Перезавантаження " + String(CHIP_NAME) + "...</i>");
+            vTaskDelay(pdMS_TO_TICKS(1200));
+            ESP.restart();
+        } else {
+            Serial.printf("[OTA] Telegram OTA FAILED: %s\n", errMsg.c_str());
+            if (m_bleClient) {
+                m_bleClient->setOtaPaused(false);
+            }
+            editMessageText(chatId, msgId,
+                            "❌ <b>OTA оновлення не вдалося!</b>\n\n"
+                            "• Причина: <code>" + errMsg + "</code>\n"
+                            "• Записано: <code>" + String(totalWritten / 1024.0f, 1) + " KB</code>\n"
+                            "ℹ️ <i>Попередня прошивка не пошкоджена, BLE роботу відновлено.</i>");
+        }
     }
 
     // Process polling updates from Telegram
@@ -481,12 +827,16 @@ private:
                 m_lastUpdateId = updateId;
             }
 
-            // Normal text message
+            // Normal text message or document (.bin firmware for OTA)
             if (update["message"].is<JsonObject>()) {
                 JsonObject msg = update["message"].as<JsonObject>();
                 int64_t chatId = msg["chat"]["id"].as<int64_t>();
-                String text = msg["text"].as<String>();
-                handleIncomingMessage(chatId, text);
+                if (msg["document"].is<JsonObject>()) {
+                    handleIncomingDocument(chatId, msg["document"].as<JsonObject>());
+                } else if (!msg["text"].isNull()) {
+                    String text = msg["text"].as<String>();
+                    handleIncomingMessage(chatId, text);
+                }
             }
             // Inline button callback query
             else if (update["callback_query"].is<JsonObject>()) {
@@ -523,7 +873,8 @@ private:
                              "📊 /status — Поточний стан АКБ, напруга, струм, потужність, SOC, температури\n"
                              "🔋 /cells — Детальна таблиця напруг по кожній комірці та точний дисбаланс ΔV\n"
                              "⚡ /control — Безпечне керування ключами заряду, розряду та балансиром\n"
-                             "ℹ️ /info — Системна інформація ESP32-C6 (Wi-Fi, Heap, Uptime)\n\n"
+                             "🔄 /ota — Оновлення прошивки по повітрю (надішліть *_app.bin або з GitHub)\n"
+                             "ℹ️ /info — Системна інформація " + String(CHIP_NAME) + " (Wi-Fi, Heap, Uptime)\n\n"
                              "💡 <i>Ви також можете користуватися зручними інлайн-кнопками під повідомленнями.</i>";
             sendMessage(chatId, welcome, buildStatusKeyboard());
         }
@@ -536,11 +887,41 @@ private:
         else if (text == "/control") {
             sendMessage(chatId, buildControlMessage(), buildControlKeyboard());
         }
+        else if (text == "/ota") {
+            sendMessage(chatId, buildOtaMenuMessage(), buildOtaMenuKeyboard());
+        }
+        else if (text.startsWith("/ota ")) {
+            String url = text.substring(5);
+            url.trim();
+            if (!url.startsWith("https://")) {
+                sendMessage(chatId, "❌ URL для OTA має починатися з <code>https://</code>.");
+                return;
+            }
+            if (url.indexOf("factory") >= 0) {
+                sendMessage(chatId, "❌ Схоже на <code>factory.bin</code>. Для OTA вкажіть посилання на <code>*_app.bin</code>.");
+                return;
+            }
+            int slashIdx = url.lastIndexOf('/');
+            String dispName = (slashIdx >= 0 && slashIdx + 1 < (int)url.length()) ? url.substring(slashIdx + 1) : "firmware.bin";
+            m_pendingOtaType = OTA_URL;
+            m_pendingOtaRef = url;
+            m_pendingOtaName = dispName;
+            m_pendingOtaSize = 0;
+            m_pendingOtaChatId = chatId;
+            m_pendingOtaTime = millis();
+
+            String prompt = "📦 <b>Підтвердження OTA за посиланням</b>\n\n";
+            prompt += "• Файл: <code>" + dispName + "</code>\n";
+            prompt += "• Джерело: <code>" + url + "</code>\n";
+            prompt += "• Платформа: <code>" + String(CHIP_NAME) + "</code>\n\n";
+            prompt += "⚠️ <i>Підтвердити завантаження та перепрошивку?</i>";
+            sendMessage(chatId, prompt, buildOtaConfirmKeyboard());
+        }
         else if (text == "/info") {
             sendMessage(chatId, buildInfoMessage());
         }
         else {
-            sendMessage(chatId, "❓ Невідома команда. Натисніть /status, /cells або /control.");
+            sendMessage(chatId, "❓ Невідома команда. Натисніть /status, /cells, /control, /ota або /info.");
         }
     }
 
@@ -637,6 +1018,46 @@ private:
             vTaskDelay(pdMS_TO_TICKS(400));
             editMessageText(chatId, msgId, buildControlMessage(), buildControlKeyboard());
         }
+
+        // Telegram OTA Callbacks
+        else if (data == "req_ota_github") {
+            if (strlen(GITHUB_OTA_URL) == 0) {
+                answerCallbackQuery(queryId, "❌ GitHub OTA URL не налаштовано для цієї платформи", true);
+                return;
+            }
+            answerCallbackQuery(queryId);
+            String url = String(GITHUB_OTA_URL);
+            int slashIdx = url.lastIndexOf('/');
+            String dispName = (slashIdx >= 0) ? url.substring(slashIdx + 1) : "firmware_app.bin";
+
+            m_pendingOtaType = OTA_URL;
+            m_pendingOtaRef = url;
+            m_pendingOtaName = dispName;
+            m_pendingOtaSize = 0;
+            m_pendingOtaChatId = chatId;
+            m_pendingOtaTime = millis();
+
+            String prompt = "☁️ <b>Підтвердження OTA з GitHub (main)</b>\n\n";
+            prompt += "• Файл: <code>" + dispName + "</code>\n";
+            prompt += "• Платформа: <code>" + String(CHIP_NAME) + "</code>\n\n";
+            prompt += "⚠️ <i>Завантажити актуальну прошивку з GitHub та оновити пристрій?</i>";
+            editMessageText(chatId, msgId, prompt, buildOtaConfirmKeyboard());
+        }
+        else if (data == "cf_ota_cancel") {
+            clearPendingOta();
+            answerCallbackQuery(queryId, "Скасовано");
+            editMessageText(chatId, msgId, "❌ OTA оновлення скасовано.", buildOtaMenuKeyboard());
+        }
+        else if (data == "cf_ota_start") {
+            if (m_pendingOtaType == OTA_NONE || m_pendingOtaChatId != chatId || (millis() - m_pendingOtaTime > OTA_CONFIRM_TIMEOUT_MS)) {
+                clearPendingOta();
+                answerCallbackQuery(queryId, "⌛ Час підтвердження вийшов, повторіть запит", true);
+                editMessageText(chatId, msgId, "⌛ Час підтвердження OTA вичерпано. Надішліть файл ще раз або викличте /ota.");
+                return;
+            }
+            answerCallbackQuery(queryId, "🚀 Запуск OTA оновлення...");
+            performTelegramOta(chatId, msgId);
+        }
     }
 
     // Proactive Push Alert Monitoring (Requirement 2)
@@ -657,10 +1078,10 @@ private:
         } else {
             if (m_wasBleConnected) {
                 if (m_bleDisconnectStartTime == 0) m_bleDisconnectStartTime = now;
-                // Alert if disconnected for > 45 seconds
-                if (now - m_bleDisconnectStartTime > 45000 && !m_alertBleDisconnectActive) {
+                // Alert if disconnected for > 90 seconds
+                if (now - m_bleDisconnectStartTime > 90000 && !m_alertBleDisconnectActive) {
                     m_alertBleDisconnectActive = true;
-                    broadcast("⚠️ <b>УВАГА: ВТРАТА ЗВ'ЯЗКУ З BMS!</b>\nESP32-C6 не може з'єднатися з BMS через Bluetooth вже понад 45 секунд.");
+                    broadcast("⚠️ <b>УВАГА: ВТРАТА ЗВ'ЯЗКУ З BMS!</b>\nESP32-C6 не може з'єднатися з BMS через Bluetooth вже понад 90 секунд.");
                 }
             }
             return; // If not connected, cannot check delta or temps
@@ -674,8 +1095,8 @@ private:
                 m_lastDeltaAlertTime = now;
                 String alert = "🚨 <b>КРИТИЧНИЙ ДИСБАЛАНС КОМІРОК!</b>\n\n"
                                "• Поточний дисбаланс: <b>" + String(deltaMv, 0) + " mV</b> (поріг: " + String(m_config.alert_delta_mv) + " mV)\n"
-                               "• Найнижча комірка: C" + String(telem.min_cell_idx + 1) + " (<code>" + String(telem.min_cell_v, 3) + " V</code>) 🔻\n"
-                               "• Найвища комірка: C" + String(telem.max_cell_idx + 1) + " (<code>" + String(telem.max_cell_v, 3) + " V</code>) 🔺\n"
+                               "• Найнижча комірка: C" + String(telem.min_cell_idx) + " (<code>" + String(telem.min_cell_v, 3) + " V</code>) 🔻\n"
+                               "• Найвища комірка: C" + String(telem.max_cell_idx) + " (<code>" + String(telem.max_cell_v, 3) + " V</code>) 🔺\n"
                                "• Стан балансира: " + String(telem.balancing_active ? "⚡ Активний" : "⚪ Не активний");
                 broadcast(alert, buildCellsKeyboard());
             }
@@ -712,7 +1133,7 @@ private:
                 String alert = "🪫 <b>УВАГА: КРИТИЧНИЙ РОЗРЯД АКБ!</b>\n\n"
                                "• Рівень заряду: <b>" + String(telem.soc) + "%</b> (поріг: " + String(m_config.alert_low_soc) + "%)\n"
                                "• Напруга АКБ: <b>" + String(telem.total_voltage, 2) + " V</b>\n"
-                               "• Мінімальна комірка: C" + String(telem.min_cell_idx + 1) + " (<code>" + String(telem.min_cell_v, 3) + " V</code>) 🔻\n"
+                               "• Мінімальна комірка: C" + String(telem.min_cell_idx) + " (<code>" + String(telem.min_cell_v, 3) + " V</code>) 🔻\n"
                                "• Залишок ємності: " + String(telem.capacity_remain, 1) + " Ah";
                 broadcast(alert, buildStatusKeyboard());
             }

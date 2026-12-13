@@ -37,6 +37,8 @@ public:
     bool setBalancer(bool enable);
     void disconnect();
     void reconnect();
+    void setOtaPaused(bool paused);
+    bool isOtaPaused() const { return m_otaPaused; }
 
     // Scanner functions
     void startScan(uint32_t durationSeconds = 5);
@@ -65,10 +67,14 @@ private:
 
     bool m_isConnected = false;
     bool m_isScanning  = false;
+    volatile bool m_otaPaused = false;
     uint32_t m_lastPollTime = 0;
     uint32_t m_lastScanStartTime = 0;
     uint32_t m_lastConnectAttempt = 0;
     uint8_t  m_pollStep = 0;
+    uint8_t  m_preferredAddrType = BLE_ADDR_PUBLIC;
+    uint8_t  m_connectFailStreak = 0;
+    bool     m_hasConnectedOnce = false;
 
     std::vector<BleDiscoveredDevice> m_discoveredDevices;
     std::vector<uint8_t> m_rxBuffer;
