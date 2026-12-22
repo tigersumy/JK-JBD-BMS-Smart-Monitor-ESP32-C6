@@ -47,6 +47,15 @@ public:
     std::vector<BleDiscoveredDevice> getDiscoveredDevices();
     String getDiscoveredDevicesJson();
 
+    // Diagnostic counters
+    uint32_t getReconnectCount() const { return m_reconnectCount; }
+    uint32_t getRxOkCount() const { return m_rxOkCount; }
+    uint32_t getRxCrcErrCount() const { return m_rxCrcErrCount; }
+    int      getLastDisconnectReason() const { return m_lastDisconnectReason; }
+    int      getBleRssi() const {
+        return (m_pClient && m_isConnected) ? m_pClient->getRssi() : 0;
+    }
+
 private:
     SemaphoreHandle_t m_mutex = nullptr;
     AppConfig m_config;
@@ -69,12 +78,19 @@ private:
     bool m_isScanning  = false;
     volatile bool m_otaPaused = false;
     uint32_t m_lastPollTime = 0;
+    uint32_t m_lastJkPollTime = 0;
     uint32_t m_lastScanStartTime = 0;
     uint32_t m_lastConnectAttempt = 0;
     uint8_t  m_pollStep = 0;
     uint8_t  m_preferredAddrType = BLE_ADDR_PUBLIC;
     uint8_t  m_connectFailStreak = 0;
     bool     m_hasConnectedOnce = false;
+
+    // Diagnostic counters
+    uint32_t m_reconnectCount = 0;
+    uint32_t m_rxOkCount = 0;
+    uint32_t m_rxCrcErrCount = 0;
+    int      m_lastDisconnectReason = 0;
 
     std::vector<BleDiscoveredDevice> m_discoveredDevices;
     std::vector<uint8_t> m_rxBuffer;

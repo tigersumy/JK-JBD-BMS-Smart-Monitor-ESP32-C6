@@ -1,4 +1,5 @@
 #include "BmsBleClient.h"
+#include "DiagLogger.h"
 #include <ArduinoJson.h>
 
 static const char* TAG = "BmsBleClient";
@@ -9,11 +10,14 @@ static BmsBleClient* s_pInstance = nullptr;
 class BmsClientCallbacks : public NimBLEClientCallbacks {
     void onConnect(NimBLEClient* pClient) override {
         Serial.println("[BLE] Connected to BMS device!");
+        DIAG_LOG("BLE", "onConnect (peer=%s)", pClient ? pClient->getPeerAddress().toString().c_str() : "?");
     }
 
     void onDisconnect(NimBLEClient* pClient, int reason) override {
         Serial.printf("[BLE] Disconnected from BMS (reason: %d)\n", reason);
+        DIAG_LOG("BLE", "onDisconnect reason=%d (0x%04X)", reason, reason & 0xFFFF);
         if (s_pInstance) {
+            s_pInstance->m_lastDisconnectReason = reason;
             s_pInstance->disconnect();
         }
     }
@@ -282,8 +286,12 @@ void BmsBleClient::loop() {
             m_lastPollTime = now;
 
             if (m_telemetry.bms_type == "JK-BMS") {
-                // If connected to JK-BMS, only poll if silent for > 4s
-                if (m_telemetry.last_update == 0 || (now - m_telemetry.last_update > 4000)) {
+                // JK-BMS streams telemetry automatically after initial 0x96.
+                // Only re-poll if silent > 12s, and throttle polls to >= 10s so JK-PB V19 won't beep.
+                if ((m_telemetry.last_update == 0 || (now - m_telemetry.last_update > 12000)) &&
+                    (now - m_lastJkPollTime > 10000)) {
+                    m_lastJkPollTime = now;
+                    DIAG_LOG("JK", "Silent >12s (age=%ums), sending 0x96 poll", (unsigned int)(now - m_telemetry.last_update));
                     sendJkPollRequest();
                 }
             } else if (m_telemetry.bms_type == "Ant-BMS") {
@@ -302,15 +310,18 @@ bool BmsBleClient::connectToDevice(const NimBLEAddress& address, const String& n
     if (m_pClient == nullptr) {
         m_pClient = NimBLEDevice::createClient();
         m_pClient->setClientCallbacks(new BmsClientCallbacks(), false);
-        m_pClient->setConnectionParams(32, 64, 0, 800); // 40ms - 80ms interval, 8s supervision timeout (robust Wi-Fi/BLE coexistence)
-        m_pClient->setConnectTimeout(4000);             // 4s connect timeout for slower-advertising / weak-RSSI BMS modules
+        m_pClient->setConnectionParams(32, 64, 0, 1200); // 40-80ms interval, 12s supervision timeout (resilient Wi-Fi/TLS coexistence)
+        m_pClient->setConnectTimeout(4000);              // 4s connect timeout for slower-advertising / weak-RSSI BMS modules
     }
 
+    DIAG_LOG("BLE", "Connecting %s (addrType=%d)", address.toString().c_str(), address.getType());
     bool ok = m_pClient->connect(address, false);
     if (!ok) {
         Serial.println("[BLE] Failed to connect with given address type.");
+        DIAG_LOG("BLE", "Connect failed (addrType=%d)", address.getType());
         return false;
     }
+    m_reconnectCount++;
 
     Serial.println("[BLE] Connected! Discovering services...");
     m_rxBuffer.clear();
@@ -808,7 +819,9 @@ void BmsBleClient::handleJbdPacket(const uint8_t* data, size_t len) {
         uint16_t expectedCrc = (uint16_t)(0x10000 - rxSum);
         uint16_t packetCrc = ((uint16_t)m_rxBuffer[expectedTotal - 3] << 8) | m_rxBuffer[expectedTotal - 2];
         if (expectedCrc != packetCrc) {
+            m_rxCrcErrCount++;
             Serial.printf("[BLE] JBD CRC mismatch for Reg 0x%02X: got 0x%04X, expected 0x%04X\n", reg, packetCrc, expectedCrc);
+            DIAG_LOG("JBD", "CRC err reg=0x%02X got=0x%04X exp=0x%04X", reg, packetCrc, expectedCrc);
             m_rxBuffer.erase(m_rxBuffer.begin());
             continue;
         }
@@ -837,6 +850,10 @@ void BmsBleClient::handleJbdPacket(const uint8_t* data, size_t len) {
             uint8_t  ntcCnt = p[22];
 
             m_telemetry.total_voltage = rawV * 0.01f;
+            if (m_telemetry.total_voltage >= 5.0f) {
+                m_telemetry.has_valid_data = true;
+                m_rxOkCount++;
+            }
             m_telemetry.current = rawI * 0.01f;
             m_telemetry.power = m_telemetry.total_voltage * fabs(m_telemetry.current);
             m_telemetry.capacity_remain = remCap * 0.01f;
@@ -1028,14 +1045,29 @@ void BmsBleClient::handleJkPacket(const uint8_t* data, size_t len) {
 
     if (m_rxBuffer.size() >= 5) {
         uint8_t frameType = m_rxBuffer[4];
-        if (frameType == 0x01 && m_rxBuffer.size() >= 300) {
-            decodeJkSettings(m_rxBuffer);
+        if (frameType == 0x01 || frameType == 0x02 || frameType == 0x03) {
+            if (m_rxBuffer.size() < 300) {
+                return; // Wait for complete 300-byte frame
+            }
+            uint8_t calcCrc = calcJkCrc(m_rxBuffer.data(), 299);
+            uint8_t frameCrc = m_rxBuffer[299];
+            if (calcCrc != frameCrc) {
+                m_rxCrcErrCount++;
+                DIAG_LOG("JK", "CRC err type=0x%02X calc=0x%02X got=0x%02X (resync)", frameType, calcCrc, frameCrc);
+                // Drop only the 4-byte header so sliding window resyncs to next valid header
+                m_rxBuffer.erase(m_rxBuffer.begin(), m_rxBuffer.begin() + 4);
+                return;
+            }
+            if (frameType == 0x01) {
+                decodeJkSettings(m_rxBuffer);
+            } else if (frameType == 0x02) {
+                decodeJkCellInfo(m_rxBuffer);
+            }
             m_rxBuffer.erase(m_rxBuffer.begin(), m_rxBuffer.begin() + 300);
-        } else if (frameType == 0x02 && m_rxBuffer.size() >= 300) {
-            decodeJkCellInfo(m_rxBuffer);
-            m_rxBuffer.erase(m_rxBuffer.begin(), m_rxBuffer.begin() + 300);
-        } else if (frameType == 0x03 && m_rxBuffer.size() >= 300) {
-            m_rxBuffer.erase(m_rxBuffer.begin(), m_rxBuffer.begin() + 300);
+        } else {
+            // Unknown / unexpected frame type after 55 AA EB 90 -> advance past header to avoid buffer stall
+            DIAG_LOG("JK", "Unknown frameType=0x%02X, resyncing", frameType);
+            m_rxBuffer.erase(m_rxBuffer.begin(), m_rxBuffer.begin() + 4);
         }
     }
 }
@@ -1065,7 +1097,8 @@ void BmsBleClient::decodeJkCellInfo(const std::vector<uint8_t>& data) {
         offset = 32; // Default to 32S
     }
 
-    // Cell Voltages (bytes 6 + i * 2)
+    // Cell Voltages (bytes 6 + i * 2) -> decode into local buffer first
+    float cellsTmp[32] = {0.0f};
     float minV = 999.0f;
     float maxV = 0.0f;
     uint8_t minIdx = 1;
@@ -1075,7 +1108,7 @@ void BmsBleClient::decodeJkCellInfo(const std::vector<uint8_t>& data) {
     for (int i = 0; i < 32; i++) {
         float v = (float)get16(6 + i * 2) * 0.001f;
         if (v >= 0.5f && v <= 5.0f) {
-            m_telemetry.cell_voltages[i] = v;
+            cellsTmp[i] = v;
             detectedCells = i + 1;
             if (v < minV) {
                 minV = v;
@@ -1086,9 +1119,20 @@ void BmsBleClient::decodeJkCellInfo(const std::vector<uint8_t>& data) {
                 maxIdx = i + 1;
             }
         } else {
-            m_telemetry.cell_voltages[i] = 0.0f;
+            cellsTmp[i] = 0.0f;
         }
     }
+
+    // Sanity check before committing decoded JK frame into live telemetry
+    float decodedTotalV = (float)get32(118 + offset) * 0.001f;
+    if (decodedTotalV < 5.0f || decodedTotalV > 120.0f || detectedCells == 0) {
+        DIAG_LOG("JK", "Dropped invalid CellInfo frame: V=%.2fV cells=%u", decodedTotalV, detectedCells);
+        return;
+    }
+
+    if (m_mutex) xSemaphoreTake(m_mutex, pdMS_TO_TICKS(50));
+
+    memcpy(m_telemetry.cell_voltages, cellsTmp, sizeof(cellsTmp));
 
     if (detectedCells > 0) {
         m_telemetry.cell_count = detectedCells;
@@ -1102,7 +1146,7 @@ void BmsBleClient::decodeJkCellInfo(const std::vector<uint8_t>& data) {
     m_telemetry.min_cell_idx = minIdx;
     m_telemetry.max_cell_idx = maxIdx;
 
-    m_telemetry.total_voltage = (float)get32(118 + offset) * 0.001f;
+    m_telemetry.total_voltage = decodedTotalV;
 
     // Current (signed 32-bit: positive = charge, negative = discharge)
     int32_t rawCurrent = (int32_t)get32(126 + offset);
@@ -1145,7 +1189,11 @@ void BmsBleClient::decodeJkCellInfo(const std::vector<uint8_t>& data) {
     }
 
     m_telemetry.connected = true;
+    m_telemetry.has_valid_data = true;
     m_telemetry.last_update = millis();
+    m_rxOkCount++;
+
+    if (m_mutex) xSemaphoreGive(m_mutex);
 
     static uint32_t lastPrint = 0;
     if (millis() - lastPrint > 5000) {
@@ -1438,6 +1486,10 @@ void BmsBleClient::decodeDalyTelemetry(uint8_t cmdId, const uint8_t* data) {
                     m_telemetry.min_cell_v = (minV < 900.0f) ? minV : 0.0f;
                     m_telemetry.min_cell_idx = minIdx;
                     m_telemetry.delta_cell_v = m_telemetry.max_cell_v - m_telemetry.min_cell_v;
+                    if (m_telemetry.total_voltage >= 5.0f) {
+                        m_telemetry.has_valid_data = true;
+                        m_rxOkCount++;
+                    }
                 }
             }
             break;
@@ -1674,6 +1726,10 @@ void BmsBleClient::decodeAntLegacyTelemetry(const uint8_t* frame) {
     m_telemetry.balancing_active   = (frame[105] != 0);
 
     m_telemetry.errors_str = "OK (Без помилок)";
+    if (sumV >= 5.0f) {
+        m_telemetry.has_valid_data = true;
+        m_rxOkCount++;
+    }
     m_telemetry.last_update = millis();
 }
 
@@ -1824,6 +1880,9 @@ void BmsBleClient::decodeRedodoTelemetry(const uint8_t* frame) {
     uint16_t soc = 0;
     memcpy(&soc, &frame[90], 2);
     m_telemetry.soc = (float)soc;
-
+    if (m_telemetry.total_voltage >= 5.0f) {
+        m_telemetry.has_valid_data = true;
+        m_rxOkCount++;
+    }
     m_telemetry.last_update = millis();
 }

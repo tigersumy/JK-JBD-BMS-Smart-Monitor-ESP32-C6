@@ -8,6 +8,7 @@
 #include <nvs_flash.h>
 
 #include "Config.h"
+#include "DiagLogger.h"
 #include "BmsBleClient.h"
 #include "TelegramBotClient.h"
 #include "WebDashboard.h"
@@ -441,10 +442,13 @@ void setup() {
     Serial.println("\n==========================================");
     Serial.println("  Universal BMS Smart Monitor (ESP32-C6)  ");
     Serial.println("   Protocols: JK | JBD | Daly | Ant | Redodo   ");
-    Serial.println("             Version: v1.4.0              ");
+    Serial.println("             Version: v1.4.1              ");
     Serial.println("==========================================");
 
     pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+    // Mount SPIFFS & record boot reset reason for /log diagnostics
+    DiagLogger::instance().init();
 
     // Load config from NVS
     g_config = ConfigManager::load();

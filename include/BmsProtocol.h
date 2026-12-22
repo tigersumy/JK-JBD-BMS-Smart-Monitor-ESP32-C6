@@ -4,6 +4,7 @@
 
 struct BmsTelemetry {
     bool     connected          = false;
+    bool     has_valid_data     = false; // True only after at least one valid telemetry frame decoded
     String   bms_type           = "None";
     String   device_name        = "";
     String   mac_address        = "";

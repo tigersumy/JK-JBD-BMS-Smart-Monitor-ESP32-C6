@@ -9,6 +9,7 @@
 
 #include "Config.h"
 #include "BmsBleClient.h"
+#include "DiagLogger.h"
 
 class TelegramBotClient {
 public:
@@ -114,16 +115,23 @@ private:
     // Alert monitoring state
     bool m_alertDeltaActive = false;
     uint32_t m_lastDeltaAlertTime = 0;
+    uint8_t m_deltaStreak = 0;
 
     bool m_alertTempActive = false;
     uint32_t m_lastTempAlertTime = 0;
+    uint8_t m_tempStreak = 0;
 
     bool m_alertLowSocActive = false;
     uint32_t m_lastLowSocAlertTime = 0;
+    uint8_t m_lowSocStreak = 0;
 
     bool m_alertBleDisconnectActive = false;
     uint32_t m_bleDisconnectStartTime = 0;
     bool m_wasBleConnected = false;
+
+    // Adaptive polling & periodic diagnostic snapshot
+    uint32_t m_lastUserActivityMs = 0;
+    uint32_t m_lastDiagSnapshotMs = 0;
 
     // Cooldown interval for recurring critical alerts (15 minutes)
     static const uint32_t ALERT_COOLDOWN_MS = 15 * 60 * 1000;
@@ -177,9 +185,47 @@ private:
                 checkAlerts();
             }
 
-            // Smooth pause between polls: preserves Wi-Fi/BLE RF coexistence on single-radio ESP32-C6
-            vTaskDelay(pdMS_TO_TICKS(4000));
+            // 3. Diagnostic logger periodic snapshot & auto-upload when timer expires
+            if (DiagLogger::instance().isRecording()) {
+                uint32_t now = millis();
+                if (now - m_lastDiagSnapshotMs >= 30000) {
+                    m_lastDiagSnapshotMs = now;
+                    logHealthSnapshot();
+                }
+                if (DiagLogger::instance().isSessionExpired()) {
+                    int64_t targetChat = DiagLogger::instance().getTargetChatId();
+                    DiagLogger::instance().stopRecording();
+                    if (targetChat != 0) {
+                        String fname = "bms_diag_" + String(millis() / 1000) + "s.txt";
+                        String cap = "📋 Автоматичний діагностичний лог завершено (" +
+                                     String(DiagLogger::instance().getLogSize() / 1024.0f, 1) + " KB).";
+                        if (!sendLogDocument(targetChat, fname, cap)) {
+                            sendMessage(targetChat, "⚠️ Запис логу завершено, але не вдалося надіслати файл. Спробуйте /log -> Надіслати файл зараз.");
+                        }
+                    }
+                }
+            }
+
+            // Adaptive polling: fast (3s) for 60s after user interaction, calm (12s) when idle.
+            // Cuts TLS handshakes 3x on single-radio ESP32-C6 to protect BLE link stability!
+            bool userActive = (m_lastUserActivityMs > 0) && ((millis() - m_lastUserActivityMs) < 60000);
+            vTaskDelay(pdMS_TO_TICKS(userActive ? 3000 : 12000));
         }
+    }
+
+    void logHealthSnapshot() {
+        if (!m_bleClient) return;
+        BmsTelemetry t = m_bleClient->getTelemetry();
+        DIAG_LOG("STAT", "V=%.2f I=%.2f SOC=%.0f dV=%.0fmV valid=%d | BLE=%d rssi=%d rx=%u crc=%u reconn=%u lastDisc=%d | WiFi=%ddBm Heap=%u/%u",
+                 t.total_voltage, t.current, t.soc, t.delta_cell_v * 1000.0f, (int)t.has_valid_data,
+                 (int)t.connected, m_bleClient->getBleRssi(),
+                 (unsigned int)m_bleClient->getRxOkCount(),
+                 (unsigned int)m_bleClient->getRxCrcErrCount(),
+                 (unsigned int)m_bleClient->getReconnectCount(),
+                 m_bleClient->getLastDisconnectReason(),
+                 WiFi.RSSI(),
+                 (unsigned int)ESP.getFreeHeap(),
+                 (unsigned int)ESP.getMinFreeHeap());
     }
 
     // Check if chat_id is present in comma/space-separated list
@@ -249,9 +295,74 @@ private:
             response = http.getString();
         } else {
             Serial.printf("[Telegram] HTTP POST '%s' failed, err: %s\n", method.c_str(), http.errorToString(httpCode).c_str());
+            DIAG_LOG("TG", "HTTP POST '%s' err=%d (%s)", method.c_str(), httpCode, http.errorToString(httpCode).c_str());
         }
         http.end(); // Closes socket and frees mbedTLS buffers immediately
         return response;
+    }
+
+    // Stream a SPIFFS file to Telegram via multipart/form-data sendDocument
+    bool sendLogDocument(int64_t chatId, const String& fileName, const String& caption) {
+        if (WiFi.status() != WL_CONNECTED || m_config.bot_token.length() == 0) return false;
+        if (!DiagLogger::instance().hasLogFile()) return false;
+
+        File f = SPIFFS.open(DiagLogger::LOG_PATH, FILE_READ);
+        if (!f || f.size() == 0) {
+            if (f) f.close();
+            return false;
+        }
+        size_t fileSize = f.size();
+
+        String boundary = "----ESP32BMSLogBoundary7MA4YWxk";
+        String head = "";
+        head += "--" + boundary + "\r\n";
+        head += "Content-Disposition: form-data; name=\"chat_id\"\r\n\r\n";
+        head += String(chatId) + "\r\n";
+        if (caption.length() > 0) {
+            head += "--" + boundary + "\r\n";
+            head += "Content-Disposition: form-data; name=\"caption\"\r\n\r\n";
+            head += caption + "\r\n";
+        }
+        head += "--" + boundary + "\r\n";
+        head += "Content-Disposition: form-data; name=\"document\"; filename=\"" + fileName + "\"\r\n";
+        head += "Content-Type: text/plain\r\n\r\n";
+
+        String tail = "\r\n--" + boundary + "--\r\n";
+        size_t totalLen = head.length() + fileSize + tail.length();
+
+        WiFiClientSecure client;
+        client.setInsecure();
+        client.setTimeout(15000);
+
+        if (!client.connect("api.telegram.org", 443)) {
+            f.close();
+            return false;
+        }
+
+        String reqHdr = "POST /bot" + m_config.bot_token + "/sendDocument HTTP/1.1\r\n";
+        reqHdr += "Host: api.telegram.org\r\n";
+        reqHdr += "Content-Type: multipart/form-data; boundary=" + boundary + "\r\n";
+        reqHdr += "Content-Length: " + String(totalLen) + "\r\n";
+        reqHdr += "Connection: close\r\n\r\n";
+
+        client.print(reqHdr);
+        client.print(head);
+
+        uint8_t buf[1024];
+        while (f.available()) {
+            size_t n = f.read(buf, sizeof(buf));
+            if (n > 0) {
+                client.write(buf, n);
+            }
+            vTaskDelay(1);
+        }
+        f.close();
+        client.print(tail);
+
+        // Read HTTP status line
+        String statusLine = client.readStringUntil('\n');
+        client.stop();
+        return (statusLine.indexOf("200") >= 0);
     }
 
     bool sendMessage(int64_t chatId, const String& text, const String& replyMarkupJson = "", const String& parseMode = "HTML", const String& overrideToken = "", String* outApiError = nullptr) {
@@ -487,23 +598,58 @@ private:
 
     String buildInfoMessage() {
         String msg = "ℹ️ <b>Системна інформація " + String(CHIP_NAME) + ":</b>\n\n";
-        msg += "• Прошивка: <b>Universal BMS Monitor v1.4.0 (Telegram OTA)</b>\n";
-        msg += "• Вільний RAM (Heap): <code>" + String(ESP.getFreeHeap() / 1024) + " KB</code>\n";
+        msg += "• Прошивка: <b>Universal BMS Monitor v1.4.1 (OTA + DiagLog)</b>\n";
+        msg += "• Причина старту: <code>" + String(DiagLogger::instance().getResetReasonName()) + "</code>\n";
+        msg += "• Вільний RAM (Heap): <code>" + String(ESP.getFreeHeap() / 1024) + " KB</code> (мін: <code>" + String(ESP.getMinFreeHeap() / 1024) + " KB</code>)\n";
         msg += "• Вільний OTA-розділ: <code>" + String(ESP.getFreeSketchSpace() / 1024) + " KB</code>\n";
         msg += "• Wi-Fi RSSI: <code>" + String(WiFi.RSSI()) + " dBm</code>\n";
         msg += "• IP адреса: <code>" + WiFi.localIP().toString() + "</code>\n";
         msg += "• Час роботи (Uptime): <code>" + String(millis() / 60000) + " хв</code>\n";
         if (m_bleClient) {
             BmsTelemetry telem = m_bleClient->getTelemetry();
-            msg += "• BLE статус: " + String(telem.connected ? "🟢 З'єднано з BMS" : "🔴 Пошук BMS...") + "\n";
+            msg += "• BLE статус: " + String(telem.connected ? "🟢 З'єднано" : "🔴 Пошук BMS...") +
+                   " (RSSI: <code>" + String(m_bleClient->getBleRssi()) + " dBm</code>)\n";
+            msg += "• BLE статистика: пакетів <code>" + String(m_bleClient->getRxOkCount()) +
+                   "</code> | CRC err: <code>" + String(m_bleClient->getRxCrcErrCount()) +
+                   "</code> | реконектів: <code>" + String(m_bleClient->getReconnectCount()) + "</code>\n";
         }
+        size_t logSz = DiagLogger::instance().getLogSize();
+        msg += "• Діагностичний лог: " + String(DiagLogger::instance().isRecording() ? "🔴 Запис триває" : "⚪ Зупинено") +
+               " (<code>" + String(logSz / 1024.0f, 1) + " KB</code>)\n";
         return msg;
+    }
+
+    String buildLogMenuMessage() {
+        DiagLogger& dl = DiagLogger::instance();
+        String msg = "📋 <b>Діагностичний лог (SPIFFS)</b>\n\n";
+        msg += "• Стан: " + String(dl.isRecording() ? "🔴 <b>Йде запис</b>" : "⚪ Зупинено") + "\n";
+        if (dl.isRecording()) {
+            uint32_t rem = dl.getRemainingSec();
+            msg += "• Залишилось: <code>" + String(rem / 60) + " хв " + String(rem % 60) + " с</code>\n";
+        }
+        msg += "• Розмір файлу: <code>" + String(dl.getLogSize() / 1024.0f, 1) + " KB</code> (ліміт 48 KB)\n";
+        msg += "• Останній ребут: <code>" + String(dl.getResetReasonName()) + "</code>\n\n";
+        msg += "💡 <i>Після завершення таймера бот автоматично надішле файл <code>.txt</code> у цей чат. Логи зберігаються у SPIFFS і не зникають навіть після перезавантаження.</i>";
+        return msg;
+    }
+
+    String buildLogMenuKeyboard() {
+        return "{\"inline_keyboard\":["
+               "[{\"text\":\"▶️ 10 хв\",\"callback_data\":\"log_start_10\"},"
+               "{\"text\":\"▶️ 15 хв\",\"callback_data\":\"log_start_15\"},"
+               "{\"text\":\"▶️ 20 хв\",\"callback_data\":\"log_start_20\"}],"
+               "[{\"text\":\"📤 Надіслати файл зараз\",\"callback_data\":\"log_send\"}],"
+               "[{\"text\":\"⏹️ Зупинити\",\"callback_data\":\"log_stop\"},"
+               "{\"text\":\"🗑️ Очистити\",\"callback_data\":\"log_clear\"}],"
+               "[{\"text\":\"🔄 Оновити\",\"callback_data\":\"log_refresh\"},"
+               "{\"text\":\"📊 Статус\",\"callback_data\":\"status_refresh\"}]"
+               "]}";
     }
 
     String buildOtaMenuMessage() {
         String msg = "🔄 <b>OTA оновлення прошивки через Telegram</b>\n\n";
         msg += "• Платформа: <code>" + String(CHIP_NAME) + "</code>\n";
-        msg += "• Поточна версія: <b>v1.4.0</b>\n";
+        msg += "• Поточна версія: <b>v1.4.1</b>\n";
         msg += "• Доступно для OTA: <code>" + String(ESP.getFreeSketchSpace() / 1024) + " KB</code>\n\n";
         msg += "<b>Способи оновлення:</b>\n";
         msg += "1️⃣ Надішліть файл <code>*_app.bin</code> документом прямо в цей чат.\n";
@@ -644,6 +790,9 @@ private:
             m_bleClient->setOtaPaused(true);
             vTaskDelay(pdMS_TO_TICKS(350));
         }
+        if (DiagLogger::instance().isRecording()) {
+            DiagLogger::instance().stopRecording();
+        }
 
         String errMsg = "";
         bool success = false;
@@ -682,7 +831,7 @@ private:
                         bool updateStarted = false;
                         uint32_t lastDataMs = millis();
 
-                        while (http.connected() && (contentLen <= 0 || totalWritten < (size_t)contentLen)) {
+                        while ((http.connected() || stream->available() > 0) && (contentLen <= 0 || totalWritten < (size_t)contentLen)) {
                             size_t avail = stream->available();
                             if (avail == 0) {
                                 if (millis() - lastDataMs > 15000) {
@@ -864,17 +1013,19 @@ private:
             sendMessage(chatId, denied);
             return;
         }
+        m_lastUserActivityMs = millis();
 
         // Handle slash commands
         if (text == "/start" || text == "/help") {
             String welcome = "👋 <b>Вітаю в Universal BMS Monitor!</b>\n\n"
-                             "Пристрій на базі <b>ESP32-C6</b> здійснює моніторинг та віддалену діагностику вашої Smart BMS через Bluetooth LE.\n\n"
+                             "Пристрій на базі <b>" + String(CHIP_NAME) + "</b> здійснює моніторинг та віддалену діагностику вашої Smart BMS через Bluetooth LE.\n\n"
                              "<b>Доступні команди:</b>\n"
                              "📊 /status — Поточний стан АКБ, напруга, струм, потужність, SOC, температури\n"
                              "🔋 /cells — Детальна таблиця напруг по кожній комірці та точний дисбаланс ΔV\n"
                              "⚡ /control — Безпечне керування ключами заряду, розряду та балансиром\n"
+                             "📋 /log — Запис діагностичних логів у SPIFFS (10/15/20 хв) та відправка файлом\n"
                              "🔄 /ota — Оновлення прошивки по повітрю (надішліть *_app.bin або з GitHub)\n"
-                             "ℹ️ /info — Системна інформація " + String(CHIP_NAME) + " (Wi-Fi, Heap, Uptime)\n\n"
+                             "ℹ️ /info — Системна інформація " + String(CHIP_NAME) + " (Wi-Fi, Heap, Uptime, BLE)\n\n"
                              "💡 <i>Ви також можете користуватися зручними інлайн-кнопками під повідомленнями.</i>";
             sendMessage(chatId, welcome, buildStatusKeyboard());
         }
@@ -917,11 +1068,42 @@ private:
             prompt += "⚠️ <i>Підтвердити завантаження та перепрошивку?</i>";
             sendMessage(chatId, prompt, buildOtaConfirmKeyboard());
         }
+        else if (text == "/log") {
+            sendMessage(chatId, buildLogMenuMessage(), buildLogMenuKeyboard());
+        }
+        else if (text.startsWith("/log ")) {
+            String arg = text.substring(5);
+            arg.trim();
+            if (arg == "stop") {
+                DiagLogger::instance().stopRecording();
+                sendMessage(chatId, "⏹️ Запис діагностичного логу зупинено.\n" + buildLogMenuMessage(), buildLogMenuKeyboard());
+            } else if (arg == "get" || arg == "send") {
+                if (!DiagLogger::instance().hasLogFile() || DiagLogger::instance().getLogSize() == 0) {
+                    sendMessage(chatId, "ℹ️ Файл логів порожній. Запустіть запис командою /log.");
+                } else {
+                    String fname = "bms_diag_" + String(millis() / 1000) + "s.txt";
+                    String cap = "📋 Діагностичний лог (" + String(DiagLogger::instance().getLogSize() / 1024.0f, 1) + " KB)";
+                    if (!sendLogDocument(chatId, fname, cap)) {
+                        sendMessage(chatId, "❌ Помилка надсилання файлу логів у Telegram.");
+                    }
+                }
+            } else {
+                int mins = arg.toInt();
+                if (mins < 1 || mins > 60) mins = 15;
+                if (DiagLogger::instance().startRecording((uint32_t)mins, chatId)) {
+                    m_lastDiagSnapshotMs = 0;
+                    logHealthSnapshot();
+                    sendMessage(chatId, "🔴 <b>Запис логів запущено на " + String(mins) + " хв!</b>\nПісля завершення файл <code>.txt</code> надійде автоматично.", buildLogMenuKeyboard());
+                } else {
+                    sendMessage(chatId, "❌ Не вдалося запустити запис у SPIFFS.");
+                }
+            }
+        }
         else if (text == "/info") {
             sendMessage(chatId, buildInfoMessage());
         }
         else {
-            sendMessage(chatId, "❓ Невідома команда. Натисніть /status, /cells, /control, /ota або /info.");
+            sendMessage(chatId, "❓ Невідома команда. Натисніть /status, /cells, /control, /log, /ota або /info.");
         }
     }
 
@@ -932,6 +1114,7 @@ private:
             answerCallbackQuery(queryId, "⛔ Доступ заборонено!", true);
             return;
         }
+        m_lastUserActivityMs = millis();
 
         // Navigation & Refresh callbacks
         if (data == "status_refresh") {
@@ -1019,6 +1202,46 @@ private:
             editMessageText(chatId, msgId, buildControlMessage(), buildControlKeyboard());
         }
 
+        // Diagnostic Log Callbacks
+        else if (data == "log_refresh") {
+            answerCallbackQuery(queryId, "🔄 Оновлено");
+            editMessageText(chatId, msgId, buildLogMenuMessage(), buildLogMenuKeyboard());
+        }
+        else if (data == "log_start_10" || data == "log_start_15" || data == "log_start_20") {
+            uint32_t mins = (data == "log_start_10") ? 10 : ((data == "log_start_15") ? 15 : 20);
+            if (DiagLogger::instance().startRecording(mins, chatId)) {
+                m_lastDiagSnapshotMs = 0;
+                logHealthSnapshot();
+                answerCallbackQuery(queryId, "🔴 Запис запущено на " + String(mins) + " хв");
+                editMessageText(chatId, msgId, buildLogMenuMessage(), buildLogMenuKeyboard());
+            } else {
+                answerCallbackQuery(queryId, "❌ Помилка SPIFFS", true);
+            }
+        }
+        else if (data == "log_stop") {
+            DiagLogger::instance().stopRecording();
+            answerCallbackQuery(queryId, "⏹️ Запис зупинено");
+            editMessageText(chatId, msgId, buildLogMenuMessage(), buildLogMenuKeyboard());
+        }
+        else if (data == "log_clear") {
+            DiagLogger::instance().stopRecording();
+            DiagLogger::instance().clearLogFile();
+            answerCallbackQuery(queryId, "🗑️ Лог очищено");
+            editMessageText(chatId, msgId, buildLogMenuMessage(), buildLogMenuKeyboard());
+        }
+        else if (data == "log_send") {
+            if (!DiagLogger::instance().hasLogFile() || DiagLogger::instance().getLogSize() == 0) {
+                answerCallbackQuery(queryId, "ℹ️ Файл логів порожній", true);
+            } else {
+                answerCallbackQuery(queryId, "📤 Надсилання файлу...");
+                String fname = "bms_diag_" + String(millis() / 1000) + "s.txt";
+                String cap = "📋 Діагностичний лог (" + String(DiagLogger::instance().getLogSize() / 1024.0f, 1) + " KB)";
+                if (!sendLogDocument(chatId, fname, cap)) {
+                    sendMessage(chatId, "❌ Не вдалося надіслати файл логів.");
+                }
+            }
+        }
+
         // Telegram OTA Callbacks
         else if (data == "req_ota_github") {
             if (strlen(GITHUB_OTA_URL) == 0) {
@@ -1087,12 +1310,20 @@ private:
             return; // If not connected, cannot check delta or temps
         }
 
-        // 2. High Cell Imbalance Alert (ΔV > alert_delta_mv)
+        // Require at least one valid decoded telemetry packet before evaluating battery alerts!
+        // Prevents false "0.00% / 0.00V / C0" alerts right after boot or BLE reconnect.
+        if (!telem.has_valid_data || telem.total_voltage < 5.0f || telem.min_cell_v < 0.5f) {
+            return;
+        }
+
+        // 2. High Cell Imbalance Alert (ΔV > alert_delta_mv, 2-sample debounce)
         float deltaMv = telem.delta_cell_v * 1000.0f;
         if (deltaMv >= m_config.alert_delta_mv) {
-            if (!m_alertDeltaActive || (now - m_lastDeltaAlertTime > ALERT_COOLDOWN_MS)) {
+            if (m_deltaStreak < 10) m_deltaStreak++;
+            if (m_deltaStreak >= 2 && (!m_alertDeltaActive || (now - m_lastDeltaAlertTime > ALERT_COOLDOWN_MS))) {
                 m_alertDeltaActive = true;
                 m_lastDeltaAlertTime = now;
+                DIAG_LOG("ALERT", "DeltaV=%.0fmV (min=C%u:%.3fV max=C%u:%.3fV)", deltaMv, telem.min_cell_idx, telem.min_cell_v, telem.max_cell_idx, telem.max_cell_v);
                 String alert = "🚨 <b>КРИТИЧНИЙ ДИСБАЛАНС КОМІРОК!</b>\n\n"
                                "• Поточний дисбаланс: <b>" + String(deltaMv, 0) + " mV</b> (поріг: " + String(m_config.alert_delta_mv) + " mV)\n"
                                "• Найнижча комірка: C" + String(telem.min_cell_idx) + " (<code>" + String(telem.min_cell_v, 3) + " V</code>) 🔻\n"
@@ -1100,36 +1331,46 @@ private:
                                "• Стан балансира: " + String(telem.balancing_active ? "⚡ Активний" : "⚪ Не активний");
                 broadcast(alert, buildCellsKeyboard());
             }
-        } else if (m_alertDeltaActive && deltaMv <= (m_config.alert_delta_mv * 0.6f)) {
-            // Imbalance normalized (hysteresis at 60% of threshold)
-            m_alertDeltaActive = false;
-            broadcast("✅ <b>НОРМАЛІЗАЦІЯ ДИСБАЛАНСУ:</b>\nРізниця напруг комірок знизилася до безпечних <b>" + String(deltaMv, 0) + " mV</b>.");
+        } else {
+            m_deltaStreak = 0;
+            if (m_alertDeltaActive && deltaMv <= (m_config.alert_delta_mv * 0.6f)) {
+                // Imbalance normalized (hysteresis at 60% of threshold)
+                m_alertDeltaActive = false;
+                broadcast("✅ <b>НОРМАЛІЗАЦІЯ ДИСБАЛАНСУ:</b>\nРізниця напруг комірок знизилася до безпечних <b>" + String(deltaMv, 0) + " mV</b>.");
+            }
         }
 
-        // 3. Overheat Alert (Temp > alert_temp_c)
+        // 3. Overheat Alert (Temp > alert_temp_c, 2-sample debounce)
         float maxTemp = max(telem.temp_mos, max(telem.temp_sensor1, telem.temp_sensor2));
         if (maxTemp >= m_config.alert_temp_c) {
-            if (!m_alertTempActive || (now - m_lastTempAlertTime > ALERT_COOLDOWN_MS)) {
+            if (m_tempStreak < 10) m_tempStreak++;
+            if (m_tempStreak >= 2 && (!m_alertTempActive || (now - m_lastTempAlertTime > ALERT_COOLDOWN_MS))) {
                 m_alertTempActive = true;
                 m_lastTempAlertTime = now;
+                DIAG_LOG("ALERT", "Overheat maxT=%.1fC (MOS=%.1f T1=%.1f T2=%.1f)", maxTemp, telem.temp_mos, telem.temp_sensor1, telem.temp_sensor2);
                 String alert = "🔥 <b>УВАГА: ПЕРЕГРІВ АКБ / СИЛОВИХ MOSFET!</b>\n\n"
                                "• Максимальна температура: <b>" + String(maxTemp, 1) + "°C</b> (поріг: " + String(m_config.alert_temp_c) + "°C)\n"
                                "• Датчик MOSFET: <code>" + String(telem.temp_mos, 1) + "°C</code>\n"
                                "• Сенсор Т1: <code>" + String(telem.temp_sensor1, 1) + "°C</code> | Т2: <code>" + String(telem.temp_sensor2, 1) + "°C</code>";
                 broadcast(alert, buildStatusKeyboard());
             }
-        } else if (m_alertTempActive && maxTemp <= (m_config.alert_temp_c - 6)) {
-            // Overheat normalized
-            m_alertTempActive = false;
-            broadcast("✅ <b>НОРМАЛІЗАЦІЯ ТЕМПЕРАТУРИ:</b>\nТемпература опустилася до безпечного рівня <b>" + String(maxTemp, 1) + "°C</b>.");
+        } else {
+            m_tempStreak = 0;
+            if (m_alertTempActive && maxTemp <= (m_config.alert_temp_c - 6)) {
+                // Overheat normalized
+                m_alertTempActive = false;
+                broadcast("✅ <b>НОРМАЛІЗАЦІЯ ТЕМПЕРАТУРИ:</b>\nТемпература опустилася до безпечного рівня <b>" + String(maxTemp, 1) + "°C</b>.");
+            }
         }
 
-        // 4. Critical Discharge Alert (SOC <= alert_low_soc or min_cell_v < 2.80V)
+        // 4. Critical Discharge Alert (SOC <= alert_low_soc or min_cell_v < 2.80V, 2-sample debounce)
         bool isLowSoc = (telem.soc <= m_config.alert_low_soc) || (telem.min_cell_v > 0.5f && telem.min_cell_v < 2.80f);
         if (isLowSoc) {
-            if (!m_alertLowSocActive || (now - m_lastLowSocAlertTime > ALERT_COOLDOWN_MS)) {
+            if (m_lowSocStreak < 10) m_lowSocStreak++;
+            if (m_lowSocStreak >= 2 && (!m_alertLowSocActive || (now - m_lastLowSocAlertTime > ALERT_COOLDOWN_MS))) {
                 m_alertLowSocActive = true;
                 m_lastLowSocAlertTime = now;
+                DIAG_LOG("ALERT", "LowSOC=%.0f%% V=%.2fV minC%u=%.3fV", telem.soc, telem.total_voltage, telem.min_cell_idx, telem.min_cell_v);
                 String alert = "🪫 <b>УВАГА: КРИТИЧНИЙ РОЗРЯД АКБ!</b>\n\n"
                                "• Рівень заряду: <b>" + String(telem.soc) + "%</b> (поріг: " + String(m_config.alert_low_soc) + "%)\n"
                                "• Напруга АКБ: <b>" + String(telem.total_voltage, 2) + " V</b>\n"
@@ -1137,10 +1378,13 @@ private:
                                "• Залишок ємності: " + String(telem.capacity_remain, 1) + " Ah";
                 broadcast(alert, buildStatusKeyboard());
             }
-        } else if (m_alertLowSocActive && telem.soc >= (m_config.alert_low_soc + 5) && telem.min_cell_v >= 3.00f) {
-            // SOC normalized
-            m_alertLowSocActive = false;
-            broadcast("✅ <b>НОРМАЛІЗАЦІЯ ЗАРЯДУ:</b>\nРівень заряду зріс до <b>" + String(telem.soc) + "%</b> (" + String(telem.total_voltage, 2) + "V).");
+        } else {
+            m_lowSocStreak = 0;
+            if (m_alertLowSocActive && telem.soc >= (m_config.alert_low_soc + 5) && telem.min_cell_v >= 3.00f) {
+                // SOC normalized
+                m_alertLowSocActive = false;
+                broadcast("✅ <b>НОРМАЛІЗАЦІЯ ЗАРЯДУ:</b>\nРівень заряду зріс до <b>" + String(telem.soc) + "%</b> (" + String(telem.total_voltage, 2) + "V).");
+            }
         }
     }
 };
