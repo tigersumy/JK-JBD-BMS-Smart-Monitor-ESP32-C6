@@ -360,8 +360,25 @@ The bot provides real-time diagnostic commands with inline keyboard buttons:
 | `/status` | **Full Battery Telemetry Report**: Total Pack Voltage (V), Battery Current with directional indicator (🟢 Charging / 🔴 Discharging / ⚪ Idle), Active Power (W), State of Charge (SOC%), Remaining Capacity (Ah), Cycle Count, Max Imbalance ($\Delta V$ in mV), MOSFET and Battery Temperatures, and live states of Charge MOS, Discharge MOS, and Balancer. |
 | `/cells` | **Detailed Cell Voltage Matrix (1–32S)**: Individual cell voltages with 1 mV precision, automatic markers for minimum (`Vmin 🔻`), maximum (`Vmax 🔺`), active balancing markers (`⚡`), and total pack $\Delta V$. |
 | `/control` | **MOSFET Power Switches & Balancer Remote**: Sends an interactive control keyboard for managing charging/discharging pathways and balancing. |
-| `/info` | **Hardware & Connectivity Diagnostics**: ESP32-C6 Uptime, free RAM Heap, Wi-Fi RSSI signal strength, BLE link status, and firmware version. |
+| `/ota` | **Over-the-Air Firmware Updates (Telegram OTA)** *(v1.4.0+)*: Update directly from GitHub (`main`), by sending a `*_app.bin` file to the chat, or via `/ota https://...`. |
+| `/log` | **SPIFFS Diagnostic Logger** *(v1.4.1+)*: Records BLE/Wi-Fi/Telegram/reboot events for 10, 15, or 20 minutes and automatically sends a `.txt` log file to the chat. |
+| `/info` | **Hardware & Connectivity Diagnostics**: Firmware version, last reset reason (`Reset reason`), free/min RAM Heap, Wi-Fi RSSI, BLE RSSI, packet/CRC/reconnect counters, and Uptime. |
 | `/help` | Detailed command manual and usage reference. |
+
+#### 🔄 Remote Firmware Updates (Telegram OTA)
+Update your device remotely without USB access in three ways:
+1. **One-click GitHub Update**: Send `/ota` -> tap **`☁️ Оновити з GitHub (main)`** -> confirm.
+2. **Direct File Upload**: Send `esp32c6_universal_bms_monitor_app.bin` (or `esp32s3_..._app.bin`) as a document directly to the bot chat and confirm.
+3. **Custom HTTPS URL**: Send `/ota https://.../firmware_app.bin`.
+
+> [!NOTE]
+> Built-in validation verifies the ESP image magic (`0xE9`), OTA app descriptor (`0xABCD5432` — rejecting accidental `factory.bin` uploads), and target chip ID (`ESP32-C6` / `ESP32-S3`). BLE is cleanly paused during flashing, and all Wi-Fi, BMS, and Telegram settings are preserved.
+
+#### 📋 Remote Diagnostics & SPIFFS Logging (`/log`)
+For remote troubleshooting of BLE links or power/stability issues:
+1. Send `/log` and choose a recording window (**10**, **15**, or **20 min**), or send `/log 15`.
+2. Logs are flushed to the onboard **SPIFFS** partition (`/diag.log`, 48 KB cap), so **logs survive unexpected reboots** and record the exact hardware reset reason (`POWERON`, `BROWNOUT`, `PANIC_CRASH`, `TASK_WDT`, etc.).
+3. When the timer expires (or when pressing **`📤 Send file now`**), the bot uploads `bms_diag_...txt` directly into the chat.
 
 #### 🛡️ Confirmation Guard for Power Switches
 To eliminate accidental power interruptions or unexpected inverter shutdowns, every switch operation requires explicit confirmation:
@@ -400,6 +417,15 @@ When push alerts are enabled, the ESP32-C6 monitors telemetry 24/7 and dispatche
   * If you perform a factory reset of Wi-Fi / BMS settings by holding the hardware **BOOT** button (> 3 sec), **Telegram credentials remain securely preserved**.
 * **Complete Removal**:
   * To permanently delete stored Telegram credentials from flash (e.g. before transferring the device), open `/setup` and click **[🗑️ Clear Telegram]**.
+
+---
+
+### Step 8. ⚡ Power Supply Recommendations (Important!)
+
+> [!WARNING]
+> **Avoid powering ESP32-C6 from power banks with low-current auto-shutoff!**  
+> ESP32-C6 averages ~60–100 mA, which causes many power banks to cut 5V output every 30–60 seconds. This results in repeated `Reset reason: POWERON` reboots (visible in `/info` and `/log`) and constant BLE reconnects (making JK-PB BMS beep every minute).  
+> Use a stable **5V 1–2A** USB power adapter or dedicated 5V DC-DC buck converter with a short, good-quality USB cable.
 
 ---
 
