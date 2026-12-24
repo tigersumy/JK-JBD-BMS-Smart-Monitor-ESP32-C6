@@ -31,6 +31,14 @@ struct TelegramConfig {
     uint16_t alert_delta_mv = 100;     // Cell imbalance threshold (mV)
     int8_t alert_temp_c    = 55;       // Overheat threshold (°C)
     uint8_t alert_low_soc  = 10;       // Critical discharge SOC threshold (%)
+
+    // Configurable SOC milestone notifications (independently toggleable)
+    bool soc_notify_high_en  = true;   // Charged milestone (e.g. >= 90%)
+    uint8_t soc_notify_high_pct = 90;
+    bool soc_notify_mid_en   = true;   // Half-used milestone (e.g. <= 50%)
+    uint8_t soc_notify_mid_pct  = 50;
+    bool soc_notify_low_en   = true;   // Low-battery alarm milestone (e.g. <= 20%)
+    uint8_t soc_notify_low_pct  = 20;
 };
 
 class ConfigManager {
@@ -91,11 +99,20 @@ public:
             tg.bot_token        = prefs.getString("token", "");
             tg.chat_ids         = prefs.getString("chats", "");
             tg.alerts_enabled   = prefs.getBool("alerts", true);
-            tg.alert_delta_mv   = prefs.getUShort("dmv", 100);
-            tg.alert_temp_c     = (int8_t)prefs.getChar("tc", 55);
-            tg.alert_low_soc    = prefs.getUChar("lsoc", 10);
+            tg.alert_delta_mv      = prefs.getUShort("dmv", 100);
+            tg.alert_temp_c        = (int8_t)prefs.getChar("tc", 55);
+            tg.alert_low_soc       = prefs.getUChar("lsoc", 10);
+            tg.soc_notify_high_en  = prefs.getBool("sn_hi_en", true);
+            tg.soc_notify_high_pct = prefs.getUChar("sn_hi_p", 90);
+            tg.soc_notify_mid_en   = prefs.getBool("sn_md_en", true);
+            tg.soc_notify_mid_pct  = prefs.getUChar("sn_md_p", 50);
+            tg.soc_notify_low_en   = prefs.getBool("sn_lo_en", true);
+            tg.soc_notify_low_pct  = prefs.getUChar("sn_lo_p", 20);
             prefs.end();
         }
+        if (tg.soc_notify_high_pct < 50 || tg.soc_notify_high_pct > 100) tg.soc_notify_high_pct = 90;
+        if (tg.soc_notify_mid_pct < 10 || tg.soc_notify_mid_pct > 95)    tg.soc_notify_mid_pct = 50;
+        if (tg.soc_notify_low_pct < 5 || tg.soc_notify_low_pct > 80)     tg.soc_notify_low_pct = 20;
         return tg;
     }
 
@@ -109,6 +126,12 @@ public:
         prefs.putUShort("dmv", tg.alert_delta_mv);
         prefs.putChar("tc", tg.alert_temp_c);
         prefs.putUChar("lsoc", tg.alert_low_soc);
+        prefs.putBool("sn_hi_en", tg.soc_notify_high_en);
+        prefs.putUChar("sn_hi_p", tg.soc_notify_high_pct);
+        prefs.putBool("sn_md_en", tg.soc_notify_mid_en);
+        prefs.putUChar("sn_md_p", tg.soc_notify_mid_pct);
+        prefs.putBool("sn_lo_en", tg.soc_notify_low_en);
+        prefs.putUChar("sn_lo_p", tg.soc_notify_low_pct);
         prefs.end();
     }
 

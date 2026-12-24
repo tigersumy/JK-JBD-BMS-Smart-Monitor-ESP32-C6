@@ -269,6 +269,12 @@ void setupHttpRoutes() {
         doc["tg_delta_mv"] = tg.alert_delta_mv;
         doc["tg_temp_c"] = tg.alert_temp_c;
         doc["tg_low_soc"] = tg.alert_low_soc;
+        doc["tg_soc_hi_en"] = tg.soc_notify_high_en;
+        doc["tg_soc_hi_pct"] = tg.soc_notify_high_pct;
+        doc["tg_soc_md_en"] = tg.soc_notify_mid_en;
+        doc["tg_soc_md_pct"] = tg.soc_notify_mid_pct;
+        doc["tg_soc_lo_en"] = tg.soc_notify_low_en;
+        doc["tg_soc_lo_pct"] = tg.soc_notify_low_pct;
 
         String response;
         serializeJson(doc, response);
@@ -311,6 +317,12 @@ void setupHttpRoutes() {
         if (!doc["tg_delta_mv"].isNull()) tg.alert_delta_mv = doc["tg_delta_mv"].as<uint16_t>();
         if (!doc["tg_temp_c"].isNull()) tg.alert_temp_c = doc["tg_temp_c"].as<int8_t>();
         if (!doc["tg_low_soc"].isNull()) tg.alert_low_soc = doc["tg_low_soc"].as<uint8_t>();
+        if (!doc["tg_soc_hi_en"].isNull()) tg.soc_notify_high_en = doc["tg_soc_hi_en"].as<bool>();
+        if (!doc["tg_soc_hi_pct"].isNull()) tg.soc_notify_high_pct = constrain(doc["tg_soc_hi_pct"].as<int>(), 50, 100);
+        if (!doc["tg_soc_md_en"].isNull()) tg.soc_notify_mid_en = doc["tg_soc_md_en"].as<bool>();
+        if (!doc["tg_soc_md_pct"].isNull()) tg.soc_notify_mid_pct = constrain(doc["tg_soc_md_pct"].as<int>(), 10, 95);
+        if (!doc["tg_soc_lo_en"].isNull()) tg.soc_notify_low_en = doc["tg_soc_lo_en"].as<bool>();
+        if (!doc["tg_soc_lo_pct"].isNull()) tg.soc_notify_low_pct = constrain(doc["tg_soc_lo_pct"].as<int>(), 5, 80);
         ConfigManager::saveTelegram(tg);
         g_telegramBot.reloadConfig();
 
@@ -442,7 +454,7 @@ void setup() {
     Serial.println("\n==========================================");
     Serial.println("  Universal BMS Smart Monitor (ESP32-C6)  ");
     Serial.println("   Protocols: JK | JBD | Daly | Ant | Redodo   ");
-    Serial.println("             Version: v1.4.1              ");
+    Serial.println("             Version: v1.4.2              ");
     Serial.println("==========================================");
 
     pinMode(BUTTON_PIN, INPUT_PULLUP);

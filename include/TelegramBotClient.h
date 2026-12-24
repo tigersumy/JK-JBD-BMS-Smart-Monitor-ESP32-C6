@@ -129,6 +129,13 @@ private:
     uint32_t m_bleDisconnectStartTime = 0;
     bool m_wasBleConnected = false;
 
+    // SOC milestone notification state (edge-triggered with 3% hysteresis)
+    bool m_socTrackerInitialized = false;
+    bool m_socHighSent = false;
+    bool m_socMidSent  = false;
+    bool m_socLowSent  = false;
+    static const uint8_t SOC_HYSTERESIS_PCT = 3;
+
     // Adaptive polling & periodic diagnostic snapshot
     uint32_t m_lastUserActivityMs = 0;
     uint32_t m_lastDiagSnapshotMs = 0;
@@ -184,6 +191,9 @@ private:
             if (m_config.alerts_enabled) {
                 checkAlerts();
             }
+
+            // 2b. Check configurable SOC milestone notifications (e.g. 90%, 50%, 20%)
+            checkSocMilestones();
 
             // 3. Diagnostic logger periodic snapshot & auto-upload when timer expires
             if (DiagLogger::instance().isRecording()) {
@@ -513,7 +523,8 @@ private:
         return "{\"inline_keyboard\":["
                "[{\"text\":\"🔄 Оновити\",\"callback_data\":\"status_refresh\"},"
                "{\"text\":\"🔋 Комірки\",\"callback_data\":\"show_cells\"}],"
-               "[{\"text\":\"⚡ Керування ключами\",\"callback_data\":\"show_control\"}]"
+               "[{\"text\":\"⚡ Керування ключами\",\"callback_data\":\"show_control\"},"
+               "{\"text\":\"🔔 Сповіщення\",\"callback_data\":\"show_alerts\"}]"
                "]}";
     }
 
@@ -598,7 +609,7 @@ private:
 
     String buildInfoMessage() {
         String msg = "ℹ️ <b>Системна інформація " + String(CHIP_NAME) + ":</b>\n\n";
-        msg += "• Прошивка: <b>Universal BMS Monitor v1.4.1 (OTA + DiagLog)</b>\n";
+        msg += "• Прошивка: <b>Universal BMS Monitor v1.4.2 (OTA + DiagLog + SOC Alerts)</b>\n";
         msg += "• Причина старту: <code>" + String(DiagLogger::instance().getResetReasonName()) + "</code>\n";
         msg += "• Вільний RAM (Heap): <code>" + String(ESP.getFreeHeap() / 1024) + " KB</code> (мін: <code>" + String(ESP.getMinFreeHeap() / 1024) + " KB</code>)\n";
         msg += "• Вільний OTA-розділ: <code>" + String(ESP.getFreeSketchSpace() / 1024) + " KB</code>\n";
@@ -617,6 +628,35 @@ private:
         msg += "• Діагностичний лог: " + String(DiagLogger::instance().isRecording() ? "🔴 Запис триває" : "⚪ Зупинено") +
                " (<code>" + String(logSz / 1024.0f, 1) + " KB</code>)\n";
         return msg;
+    }
+
+    String buildAlertsMessage() {
+        String msg = "🔔 <b>Налаштування сповіщень по заряду (SOC)</b>\n\n";
+        msg += "• 🔋 <b>Заряджена (≥" + String(m_config.soc_notify_high_pct) + "%):</b> " +
+               String(m_config.soc_notify_high_en ? "🟢 УВІМК" : "⚪ ВИМК") + "\n";
+        msg += "• ⚠️ <b>Половина (≤" + String(m_config.soc_notify_mid_pct) + "%):</b> " +
+               String(m_config.soc_notify_mid_en ? "🟢 УВІМК" : "⚪ ВИМК") + "\n";
+        msg += "• 🚨 <b>Аларм (≤" + String(m_config.soc_notify_low_pct) + "%):</b> " +
+               String(m_config.soc_notify_low_en ? "🟢 УВІМК" : "⚪ ВИМК") + "\n\n";
+        msg += "• 🛡️ <b>Аварійні алерти (ΔV, перегрів, BLE):</b> " +
+               String(m_config.alerts_enabled ? "🟢 УВІМК" : "⚪ ВИМК") + "\n\n";
+        msg += "💡 <i>Натискайте кнопки нижче для вмикання/вимикання. Щоб змінити пороги %, надішліть:</i>\n"
+               "<code>/alerts 90 50 20</code>";
+        return msg;
+    }
+
+    String buildAlertsKeyboard() {
+        String hiTxt = String(m_config.soc_notify_high_en ? "🟢 " : "⚪ ") + "Заряджена ≥" + String(m_config.soc_notify_high_pct) + "%";
+        String mdTxt = String(m_config.soc_notify_mid_en  ? "🟢 " : "⚪ ") + "Половина ≤" + String(m_config.soc_notify_mid_pct) + "%";
+        String loTxt = String(m_config.soc_notify_low_en  ? "🟢 " : "⚪ ") + "Аларм ≤" + String(m_config.soc_notify_low_pct) + "%";
+        String alTxt = String(m_config.alerts_enabled     ? "🟢 " : "⚪ ") + "Аварійні алерти";
+        return "{\"inline_keyboard\":["
+               "[{\"text\":\"" + hiTxt + "\",\"callback_data\":\"tg_toggle_soc_hi\"}],"
+               "[{\"text\":\"" + mdTxt + "\",\"callback_data\":\"tg_toggle_soc_md\"}],"
+               "[{\"text\":\"" + loTxt + "\",\"callback_data\":\"tg_toggle_soc_lo\"}],"
+               "[{\"text\":\"" + alTxt + "\",\"callback_data\":\"tg_toggle_alerts\"}],"
+               "[{\"text\":\"📊 Назад до статусу\",\"callback_data\":\"status_refresh\"}]"
+               "]}";
     }
 
     String buildLogMenuMessage() {
@@ -649,7 +689,7 @@ private:
     String buildOtaMenuMessage() {
         String msg = "🔄 <b>OTA оновлення прошивки через Telegram</b>\n\n";
         msg += "• Платформа: <code>" + String(CHIP_NAME) + "</code>\n";
-        msg += "• Поточна версія: <b>v1.4.1</b>\n";
+        msg += "• Поточна версія: <b>v1.4.2</b>\n";
         msg += "• Доступно для OTA: <code>" + String(ESP.getFreeSketchSpace() / 1024) + " KB</code>\n\n";
         msg += "<b>Способи оновлення:</b>\n";
         msg += "1️⃣ Надішліть файл <code>*_app.bin</code> документом прямо в цей чат.\n";
@@ -1023,6 +1063,7 @@ private:
                              "📊 /status — Поточний стан АКБ, напруга, струм, потужність, SOC, температури\n"
                              "🔋 /cells — Детальна таблиця напруг по кожній комірці та точний дисбаланс ΔV\n"
                              "⚡ /control — Безпечне керування ключами заряду, розряду та балансиром\n"
+                             "🔔 /alerts — Налаштування сповіщень по % заряду (90% / 50% / 20%)\n"
                              "📋 /log — Запис діагностичних логів у SPIFFS (10/15/20 хв) та відправка файлом\n"
                              "🔄 /ota — Оновлення прошивки по повітрю (надішліть *_app.bin або з GitHub)\n"
                              "ℹ️ /info — Системна інформація " + String(CHIP_NAME) + " (Wi-Fi, Heap, Uptime, BLE)\n\n"
@@ -1037,6 +1078,22 @@ private:
         }
         else if (text == "/control") {
             sendMessage(chatId, buildControlMessage(), buildControlKeyboard());
+        }
+        else if (text == "/alerts") {
+            sendMessage(chatId, buildAlertsMessage(), buildAlertsKeyboard());
+        }
+        else if (text.startsWith("/alerts ")) {
+            int hi = 0, md = 0, lo = 0;
+            if (sscanf(text.c_str() + 8, "%d %d %d", &hi, &md, &lo) == 3) {
+                m_config.soc_notify_high_pct = constrain(hi, 50, 100);
+                m_config.soc_notify_mid_pct  = constrain(md, 10, 95);
+                m_config.soc_notify_low_pct  = constrain(lo, 5, 80);
+                ConfigManager::saveTelegram(m_config);
+                m_socTrackerInitialized = false;
+                sendMessage(chatId, "✅ Пороги SOC оновлено!\n\n" + buildAlertsMessage(), buildAlertsKeyboard());
+            } else {
+                sendMessage(chatId, "❌ Формат: <code>/alerts 90 50 20</code> (заряджена, половина, аларм).");
+            }
         }
         else if (text == "/ota") {
             sendMessage(chatId, buildOtaMenuMessage(), buildOtaMenuKeyboard());
@@ -1128,6 +1185,37 @@ private:
         else if (data == "show_control" || data == "control_refresh") {
             answerCallbackQuery(queryId, "⚡ Панель керування");
             editMessageText(chatId, msgId, buildControlMessage(), buildControlKeyboard());
+        }
+        else if (data == "show_alerts") {
+            answerCallbackQuery(queryId, "🔔 Сповіщення SOC");
+            editMessageText(chatId, msgId, buildAlertsMessage(), buildAlertsKeyboard());
+        }
+        else if (data == "tg_toggle_soc_hi") {
+            m_config.soc_notify_high_en = !m_config.soc_notify_high_en;
+            ConfigManager::saveTelegram(m_config);
+            m_socTrackerInitialized = false;
+            answerCallbackQuery(queryId, m_config.soc_notify_high_en ? "🟢 Увімкнено" : "⚪ Вимкнено");
+            editMessageText(chatId, msgId, buildAlertsMessage(), buildAlertsKeyboard());
+        }
+        else if (data == "tg_toggle_soc_md") {
+            m_config.soc_notify_mid_en = !m_config.soc_notify_mid_en;
+            ConfigManager::saveTelegram(m_config);
+            m_socTrackerInitialized = false;
+            answerCallbackQuery(queryId, m_config.soc_notify_mid_en ? "🟢 Увімкнено" : "⚪ Вимкнено");
+            editMessageText(chatId, msgId, buildAlertsMessage(), buildAlertsKeyboard());
+        }
+        else if (data == "tg_toggle_soc_lo") {
+            m_config.soc_notify_low_en = !m_config.soc_notify_low_en;
+            ConfigManager::saveTelegram(m_config);
+            m_socTrackerInitialized = false;
+            answerCallbackQuery(queryId, m_config.soc_notify_low_en ? "🟢 Увімкнено" : "⚪ Вимкнено");
+            editMessageText(chatId, msgId, buildAlertsMessage(), buildAlertsKeyboard());
+        }
+        else if (data == "tg_toggle_alerts") {
+            m_config.alerts_enabled = !m_config.alerts_enabled;
+            ConfigManager::saveTelegram(m_config);
+            answerCallbackQuery(queryId, m_config.alerts_enabled ? "🟢 Аварійні алерти УВІМК" : "⚪ Аварійні алерти ВИМК");
+            editMessageText(chatId, msgId, buildAlertsMessage(), buildAlertsKeyboard());
         }
 
         // Switch Request Confirmation Prompts (Requirement 1)
@@ -1384,6 +1472,71 @@ private:
                 // SOC normalized
                 m_alertLowSocActive = false;
                 broadcast("✅ <b>НОРМАЛІЗАЦІЯ ЗАРЯДУ:</b>\nРівень заряду зріс до <b>" + String(telem.soc) + "%</b> (" + String(telem.total_voltage, 2) + "V).");
+            }
+        }
+    }
+
+    // Configurable SOC milestone notifications (e.g. 90% charged, 50% half-used, 20% alarm)
+    void checkSocMilestones() {
+        if (!m_bleClient) return;
+        if (!m_config.soc_notify_high_en && !m_config.soc_notify_mid_en && !m_config.soc_notify_low_en) return;
+
+        BmsTelemetry telem = m_bleClient->getTelemetry();
+        if (!telem.connected || !telem.has_valid_data || telem.total_voltage < 1.0f) return;
+
+        uint8_t soc = (uint8_t)constrain((int)roundf(telem.soc), 0, 100);
+
+        // Initialize baseline on first valid reading so reboot doesn't spam current state
+        if (!m_socTrackerInitialized) {
+            m_socHighSent = (soc >= m_config.soc_notify_high_pct);
+            m_socMidSent  = (soc <= m_config.soc_notify_mid_pct);
+            m_socLowSent  = (soc <= m_config.soc_notify_low_pct);
+            m_socTrackerInitialized = true;
+            return;
+        }
+
+        // 1. Charged milestone (e.g. >= 90%)
+        if (m_config.soc_notify_high_en) {
+            if (soc >= m_config.soc_notify_high_pct && !m_socHighSent) {
+                m_socHighSent = true;
+                DIAG_LOG("SOC", "Milestone HIGH reached: %u%% (>=%u%%)", soc, m_config.soc_notify_high_pct);
+                String msg = "🔋 <b>АКБ ЗАРЯДЖЕНА (" + String(soc) + "%)!</b>\n\n"
+                             "• Заряд: <b>" + String(soc) + "%</b> (" + String(telem.capacity_remain, 1) + " / " + String(telem.capacity_nominal, 1) + " Ah)\n"
+                             "• Напруга: <code>" + String(telem.total_voltage, 2) + " V</code> | Струм: <code>" + String(telem.current >= 0 ? "+" : "") + String(telem.current, 2) + " A</code>\n"
+                             "✅ <i>АКБ заряджена, все норм.</i>";
+                broadcast(msg, buildStatusKeyboard());
+            } else if (m_socHighSent && soc + SOC_HYSTERESIS_PCT <= m_config.soc_notify_high_pct) {
+                m_socHighSent = false;
+            }
+        }
+
+        // 2. Half-used milestone (e.g. <= 50%)
+        if (m_config.soc_notify_mid_en) {
+            if (soc <= m_config.soc_notify_mid_pct && !m_socMidSent) {
+                m_socMidSent = true;
+                DIAG_LOG("SOC", "Milestone MID reached: %u%% (<=%u%%)", soc, m_config.soc_notify_mid_pct);
+                String msg = "⚠️ <b>ПОЛОВИНА ЗАРЯДУ ВИКОРИСТАНА (" + String(soc) + "%)!</b>\n\n"
+                             "• Заряд: <b>" + String(soc) + "%</b> (" + String(telem.capacity_remain, 1) + " / " + String(telem.capacity_nominal, 1) + " Ah)\n"
+                             "• Напруга: <code>" + String(telem.total_voltage, 2) + " V</code> | Струм: <code>" + String(telem.current >= 0 ? "+" : "") + String(telem.current, 2) + " A</code>\n"
+                             "💡 <i>Увага: використана половина заряду батареї.</i>";
+                broadcast(msg, buildStatusKeyboard());
+            } else if (m_socMidSent && soc >= (m_config.soc_notify_mid_pct + SOC_HYSTERESIS_PCT)) {
+                m_socMidSent = false;
+            }
+        }
+
+        // 3. Low-battery alarm milestone (e.g. <= 20%)
+        if (m_config.soc_notify_low_en) {
+            if (soc <= m_config.soc_notify_low_pct && !m_socLowSent) {
+                m_socLowSent = true;
+                DIAG_LOG("SOC", "Milestone LOW reached: %u%% (<=%u%%)", soc, m_config.soc_notify_low_pct);
+                String msg = "🚨 <b>АЛАРМ: НИЗЬКИЙ ЗАРЯД АКБ (" + String(soc) + "%)!</b>\n\n"
+                             "• Заряд: <b>" + String(soc) + "%</b> (" + String(telem.capacity_remain, 1) + " / " + String(telem.capacity_nominal, 1) + " Ah)\n"
+                             "• Напруга: <code>" + String(telem.total_voltage, 2) + " V</code> | Струм: <code>" + String(telem.current >= 0 ? "+" : "") + String(telem.current, 2) + " A</code>\n"
+                             "⚡ <i>Аларм! Скоро залишимось без світла.</i>";
+                broadcast(msg, buildStatusKeyboard());
+            } else if (m_socLowSent && soc >= (m_config.soc_notify_low_pct + SOC_HYSTERESIS_PCT)) {
+                m_socLowSent = false;
             }
         }
     }

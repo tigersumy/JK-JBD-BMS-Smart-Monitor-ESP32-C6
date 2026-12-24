@@ -796,6 +796,31 @@ static const char SETUP_HTML[] PROGMEM = R"rawliteral(
             <label for="tg-alerts" style="margin-bottom:0; cursor:pointer;" data-i18n="tg_alerts_lbl">Надсилати Push-сповіщення при аваріях (ΔV > 100мВ, перегрів, розряд)</label>
           </div>
 
+          <div style="border-top:1px solid #30363d; padding-top:10px; margin-top:4px; display:flex; flex-direction:column; gap:8px;">
+            <label style="font-weight:600; margin-bottom:2px;" data-i18n="tg_soc_title">🔔 Сповіщення по рівню заряду АКБ (SOC %):</label>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+              <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
+                <input type="checkbox" id="tg-soc-hi-en" checked style="width:17px; height:17px; cursor:pointer;">
+                <span data-i18n="tg_soc_hi_lbl">🔋 Заряджена (≥ %)</span>
+              </label>
+              <input type="number" id="tg-soc-hi-pct" min="50" max="100" value="90" style="width:74px; text-align:center; padding:6px;">
+            </div>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+              <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
+                <input type="checkbox" id="tg-soc-md-en" checked style="width:17px; height:17px; cursor:pointer;">
+                <span data-i18n="tg_soc_md_lbl">⚠️ Половина заряду (≤ %)</span>
+              </label>
+              <input type="number" id="tg-soc-md-pct" min="10" max="95" value="50" style="width:74px; text-align:center; padding:6px;">
+            </div>
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+              <label style="display:flex; align-items:center; gap:8px; margin:0; cursor:pointer;">
+                <input type="checkbox" id="tg-soc-lo-en" checked style="width:17px; height:17px; cursor:pointer;">
+                <span data-i18n="tg_soc_lo_lbl">🚨 Аларм розряду (≤ %)</span>
+              </label>
+              <input type="number" id="tg-soc-lo-pct" min="5" max="80" value="20" style="width:74px; text-align:center; padding:6px;">
+            </div>
+          </div>
+
           <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
             <button type="button" class="btn" id="btn-tg-test" onclick="testTelegram()" style="background:#1f6feb; border-color:#388bfd; flex:1;" data-i18n="btn_tg_test">🔔 Тест сповіщення</button>
             <button type="button" class="btn" id="btn-tg-clear" onclick="clearTelegramCredentials()" style="background:rgba(248,81,73,0.15); border-color:#f85149; color:#f85149;" data-i18n="btn_tg_clear">🗑️ Очистити Telegram</button>
@@ -846,6 +871,10 @@ static const char SETUP_HTML[] PROGMEM = R"rawliteral(
         tg_chats_lbl: "Authorized User / Chat IDs (comma-separated):",
         tg_chats_hint: "Find your ID with @userinfobot. Only these IDs can access and control the BMS.",
         tg_alerts_lbl: "Send proactive alerts on critical events (ΔV > 100mV, overheat, low SOC)",
+        tg_soc_title: "🔔 Battery Charge Level Notifications (SOC %):",
+        tg_soc_hi_lbl: "🔋 Battery Charged (≥ %)",
+        tg_soc_md_lbl: "⚠️ Half Charge Used (≤ %)",
+        tg_soc_lo_lbl: "🚨 Low Battery Alarm (≤ %)",
         btn_tg_test: "🔔 Test Message",
         btn_tg_clear: "🗑️ Clear Telegram",
         confirm_tg_clear: "Are you sure you want to completely erase Telegram Bot Token and User IDs?",
@@ -888,6 +917,10 @@ static const char SETUP_HTML[] PROGMEM = R"rawliteral(
         tg_chats_hint: "Дізнатися свій ID можна через @userinfobot. Тільки зазначені акаунти матимуть доступ до бота.",
         tg_start_reminder: "⚠️ Обов'язково: відкрийте в Telegram вашого бота та натисніть START (Розпочати) перед тестом, інакше Telegram відхилить відправку!",
         tg_alerts_lbl: "Надсилати Push-сповіщення при аваріях (ΔV > 100мВ, перегрів, розряд)",
+        tg_soc_title: "🔔 Сповіщення по рівню заряду АКБ (SOC %):",
+        tg_soc_hi_lbl: "🔋 Заряджена (≥ %)",
+        tg_soc_md_lbl: "⚠️ Половина заряду (≤ %)",
+        tg_soc_lo_lbl: "🚨 Аларм розряду (≤ %)",
         btn_tg_test: "🔔 Тест сповіщення",
         btn_tg_clear: "🗑️ Очистити Telegram",
         confirm_tg_clear: "Ви дійсно бажаєте повністю видалити токен та User ID Telegram-бота?",
@@ -1052,7 +1085,13 @@ static const char SETUP_HTML[] PROGMEM = R"rawliteral(
         tg_enabled: document.getElementById('tg-enabled').checked,
         tg_token: document.getElementById('tg-token').value.trim(),
         tg_chats: document.getElementById('tg-chats').value.trim(),
-        tg_alerts: document.getElementById('tg-alerts').checked
+        tg_alerts: document.getElementById('tg-alerts').checked,
+        tg_soc_hi_en: document.getElementById('tg-soc-hi-en').checked,
+        tg_soc_hi_pct: parseInt(document.getElementById('tg-soc-hi-pct').value) || 90,
+        tg_soc_md_en: document.getElementById('tg-soc-md-en').checked,
+        tg_soc_md_pct: parseInt(document.getElementById('tg-soc-md-pct').value) || 50,
+        tg_soc_lo_en: document.getElementById('tg-soc-lo-en').checked,
+        tg_soc_lo_pct: parseInt(document.getElementById('tg-soc-lo-pct').value) || 20
       };
 
       const btnSub = document.getElementById('btn-submit');
@@ -1095,6 +1134,12 @@ static const char SETUP_HTML[] PROGMEM = R"rawliteral(
           if (cfg.tg_token) document.getElementById('tg-token').value = cfg.tg_token;
           if (cfg.tg_chats) document.getElementById('tg-chats').value = cfg.tg_chats;
           if (cfg.tg_alerts !== undefined) document.getElementById('tg-alerts').checked = cfg.tg_alerts;
+          if (cfg.tg_soc_hi_en !== undefined) document.getElementById('tg-soc-hi-en').checked = cfg.tg_soc_hi_en;
+          if (cfg.tg_soc_hi_pct !== undefined) document.getElementById('tg-soc-hi-pct').value = cfg.tg_soc_hi_pct;
+          if (cfg.tg_soc_md_en !== undefined) document.getElementById('tg-soc-md-en').checked = cfg.tg_soc_md_en;
+          if (cfg.tg_soc_md_pct !== undefined) document.getElementById('tg-soc-md-pct').value = cfg.tg_soc_md_pct;
+          if (cfg.tg_soc_lo_en !== undefined) document.getElementById('tg-soc-lo-en').checked = cfg.tg_soc_lo_en;
+          if (cfg.tg_soc_lo_pct !== undefined) document.getElementById('tg-soc-lo-pct').value = cfg.tg_soc_lo_pct;
         }
       } catch(e) {}
     }
